@@ -145,14 +145,26 @@ export const SFTPUploadDirParamsSchema = z.object({
     .array(z.string())
     .optional()
     .describe("通配排除规则列表（例如 ['**/node_modules/**', '**/.git/**']），匹配的文件与目录将被忽略不传输"),
+  excludeGit: z
+    .boolean()
+    .default(true)
+    .describe("是否默认排除 .git 目录及其子文件，默认 true"),
   useGitignore: z
     .boolean()
     .default(true)
     .describe("是否自动读取待同步目录下的 .gitignore 文件规则并合并至排除清单，默认 true"),
+  compress: z
+    .boolean()
+    .default(true)
+    .describe("是否启用 gzip (level 1) 压缩流传输，局域网或虚拟机环境可设为 false 以降低 CPU 开销，默认 true"),
+  executablePatterns: z
+    .array(z.string())
+    .optional()
+    .describe("Windows 宿主机上传时额外强制赋予可执行权限 (0o755) 的文件匹配规则列表"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
 });
 
-export type SFTPUploadDirParams = z.infer<typeof SFTPUploadDirParamsSchema>;
+export type SFTPUploadDirParams = z.input<typeof SFTPUploadDirParamsSchema>;
 
 /**
  * 远程目录批量流式下载入参 Schema

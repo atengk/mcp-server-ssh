@@ -897,9 +897,28 @@ export function createMCPServer(options?: MCPServerOptions): McpServer {
     "sftp_upload_dir",
     "基于纯 JS 内存流式 Tar 架构将宿主机本地整个目录树批量打包上传至远程主机并解压",
     SFTPUploadDirParamsSchema.shape,
-    async (params) => {
+    async (params, extra) => {
       try {
-        const result = await sftpService.uploadDir(params);
+        const progressToken = extra?._meta?.progressToken;
+        const result = await sftpService.uploadDir(params, {
+          onProgress:
+            progressToken !== undefined
+              ? ({ progress, message }) => {
+                  void extra
+                    .sendNotification({
+                      method: "notifications/progress",
+                      params: {
+                        progressToken,
+                        progress,
+                        ...(message ? { message } : {}),
+                      },
+                    })
+                    .catch(() => {
+                      // 客户端不支持或已断开进度通知时静默忽略
+                    });
+                }
+              : undefined,
+        });
         return {
           content: [
             {

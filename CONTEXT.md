@@ -182,6 +182,10 @@ _Avoid_: Foreground Process (前台阻塞进程), Daemon Thread (守护线程)
 在双向流式目录归档传输过程中，依据 Glob 通配符模式或项目级 `.gitignore` 规则动态拦截并剔除冗余依赖与二进制文件的机制。
 _Avoid_: Blacklist (非标准黑名单), Silent Skip
 
+**Executable Permission Compensation (可执行权限补偿)**:
+在跨平台（如 Windows NTFS 向远程 Linux/Unix）执行流式目录传输时，因宿主机文件系统缺失 POSIX 权限位，依据文件扩展名、Shebang（`#!/`）头或显式规则在归档阶段自动补全 `0o755` 可执行权限并规范普通文件为 `0o644` 的机制。
+_Avoid_: Chmod Post-Hook (事后全量改权), Raw Windows Mode (透传 Windows 伪权限)
+
 **Privilege Escalation (非交互特权提权 / Sudo)**:
 在无 TTY 分配的无状态执行环境中，通过专有密码流管道（`sudo -S`）将受管凭据无回显下发至安全进程的特权命令提升机制。
 _Avoid_: Root Login (直接以 Root 建连), Insecure Command Piping (明文命令管道)

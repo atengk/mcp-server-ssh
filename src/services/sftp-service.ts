@@ -32,6 +32,25 @@ import {
 /**
  * SFTP 选项配置
  */
+/**
+ * 预编译的 Glob 匹配器
+ */
+interface CompiledGlobMatcher {
+  exactName?: string;
+  extension?: string;
+  regex?: RegExp;
+}
+
+/**
+ * 远程目录流式上传的可选运行时控制项
+ */
+export interface SFTPUploadDirOptions {
+  /** 覆盖平台判断（默认 process.platform，主要用于跨平台单元测试） */
+  platform?: NodeJS.Platform;
+  /** 流式上传进度回调 */
+  onProgress?: (info: { progress: number; message?: string }) => void;
+}
+
 export interface SFTPServiceOptions {
   connectionPool: ConnectionPool;
 }
@@ -464,14 +483,131 @@ export class SFTPService {
   }
 
   /**
+   * 预编译 Glob 匹配规则，支持 `**\/`、`/**`、`*.ext` 与精确路径段匹配
+   *
+   * @param patterns 原始规则字符串列表
+   * @return 预编译后的匹配器数组
+   */
+  private compileGlobMatchers(patterns: string[]): CompiledGlobMatcher[] {
+    const compiled: CompiledGlobMatcher[] = [];
+
+    for (const rawPattern of patterns) {
+      const pattern = rawPattern.trim();
+      if (!pattern || pattern.startsWith("#")) continue;
+      const cleanPattern = pattern.replace(/^\/+|\/+$/g, "");
+      if (!cleanPattern) continue;
+
+      if (cleanPattern.startsWith("*.") && !cleanPattern.includes("/")) {
+        compiled.push({ extension: cleanPattern.slice(1) });
+      } else if (!cleanPattern.includes("*") && !cleanPattern.includes("?") && !cleanPattern.includes("/")) {
+        compiled.push({ exactName: cleanPattern });
+      } else {
+        // 先转义正则元字符（保留 * 与 ?），再依次展开 ? 与 ** / * 通配符（避免 ? 替换误伤 (?:...)）
+        const escaped = cleanPattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+        const regexBody = escaped
+          .replace(/\?/g, "[^/]")
+          .replace(/\*\*\//g, "(?:.*/)?")
+          .replace(/\/\*\*/g, "(?:/.*)?")
+          .replace(/\*\*/g, ".*")
+          .replace(/(?<!\.)\*/g, "[^/]*");
+
+        try {
+          compiled.push({
+            regex: new RegExp(`^(?:.*/)?${regexBody}(?:/.*)?$`),
+          });
+        } catch {
+          // 非法正则忽略
+        }
+      }
+    }
+
+    return compiled;
+  }
+
+  /**
+   * 判断相对路径是否命中任意预编译 Glob 匹配器
+   */
+  private matchesCompiledGlob(relPath: string, matchers: CompiledGlobMatcher[]): boolean {
+    const parts = relPath.split("/");
+    const filename = parts[parts.length - 1];
+
+    for (const matcher of matchers) {
+      if (matcher.exactName && (filename === matcher.exactName || parts.includes(matcher.exactName))) {
+        return true;
+      }
+      if (matcher.extension && filename.endsWith(matcher.extension)) {
+        return true;
+      }
+      if (matcher.regex && matcher.regex.test(relPath)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * 仅读取文件前 2 个字节探测是否包含 Shebang (`#!`) 头
+   */
+  private hasShebangSync(filePath: string, fileSize: number): boolean {
+    if (fileSize < 2) return false;
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(filePath, "r");
+      const header = Buffer.allocUnsafe(2);
+      const bytesRead = fs.readSync(fd, header, 0, 2, 0);
+      return bytesRead === 2 && header[0] === 0x23 && header[1] === 0x21;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+    }
+  }
+
+  /**
+   * 解析 Tar 归档条目的 POSIX 权限位（Windows 下执行可执行权限补偿）
+   */
+  private resolveTarEntryMode(ctx: {
+    fullPath: string;
+    relPath: string;
+    isDir: boolean;
+    stat: fs.Stats;
+    platform: NodeJS.Platform;
+    executableMatchers: CompiledGlobMatcher[];
+  }): number {
+    if (ctx.platform !== "win32") {
+      return ctx.stat.mode;
+    }
+    if (ctx.isDir) {
+      return 0o755;
+    }
+    if (
+      ctx.relPath.endsWith(".sh") ||
+      this.matchesCompiledGlob(ctx.relPath, ctx.executableMatchers) ||
+      this.hasShebangSync(ctx.fullPath, ctx.stat.size)
+    ) {
+      return 0o755;
+    }
+    return 0o644;
+  }
+
+  /**
    * 将本地目录树通过纯 JS 流式 Tar 打包流式上传解压至远程主机
    *
    * @param params 目录上传入参
+   * @param options 可选运行时控制项（平台覆盖、进度回调）
    * @return 上传结果及归档统计
    * @throws 本地目录不存在或远程解包失败时抛出异常
    */
   public async uploadDir(
-    params: SFTPUploadDirParams
+    params: SFTPUploadDirParams,
+    options?: SFTPUploadDirOptions
   ): Promise<{
     success: boolean;
     localPath: string;
@@ -490,9 +626,14 @@ export class SFTPService {
 
     const normalizedRemotePath = path.posix.normalize(params.remotePath);
     const escapedRemote = normalizedRemotePath.replace(/'/g, "'\\''");
+    const platform = options?.platform ?? process.platform;
+    const useCompress = params.compress !== false;
 
-    // 收集待排除规则清单
+    // 1. 收集待排除规则与可执行权限规则并预编译
     const excludePatterns: string[] = [...(params.excludePatterns || [])];
+    if (params.excludeGit !== false) {
+      excludePatterns.push(".git");
+    }
     if (params.useGitignore !== false) {
       const gitignorePath = path.join(params.localPath, ".gitignore");
       if (fs.existsSync(gitignorePath)) {
@@ -505,93 +646,50 @@ export class SFTPService {
       }
     }
 
+    const compiledExcludes = this.compileGlobMatchers(excludePatterns);
+    const compiledExecutables = this.compileGlobMatchers(params.executablePatterns || []);
+
     const pack = tar.pack();
     let totalFiles = 0;
     let totalBytes = 0;
+    let lastProgressAt = 0;
 
-    // 预编译排除规则匹配器，避免在递归遍历中反复实例化正则
-    interface CompiledMatcher {
-      exactName?: string;
-      extension?: string;
-      regex?: RegExp;
-    }
-
-    const compiledMatchers: CompiledMatcher[] = [];
-    for (const rawPattern of excludePatterns) {
-      const pattern = rawPattern.trim();
-      if (!pattern || pattern.startsWith("#")) continue;
-      const cleanPattern = pattern.replace(/^\/+|\/+$/g, "");
-
-      if (cleanPattern.startsWith("*.")) {
-        compiledMatchers.push({ extension: cleanPattern.slice(1) });
-      } else if (!cleanPattern.includes("*") && !cleanPattern.includes("?")) {
-        compiledMatchers.push({ exactName: cleanPattern });
-      } else {
-        const regexPattern = cleanPattern
-          .replace(/\*\*/g, ".*")
-          .replace(/(?<!\.)\*/g, "[^/]*")
-          .replace(/\?/g, ".");
-        try {
-          compiledMatchers.push({
-            regex: new RegExp(`(^|/)${regexPattern}($|/)`),
-          });
-        } catch {
-          // 非法正则忽略
-        }
-      }
-    }
-
-    const isExcluded = (relPath: string) => {
-      const parts = relPath.split("/");
-      const filename = parts[parts.length - 1];
-
-      for (const matcher of compiledMatchers) {
-        if (matcher.exactName && (filename === matcher.exactName || parts.includes(matcher.exactName))) {
-          return true;
-        }
-        if (matcher.extension && filename.endsWith(matcher.extension)) {
-          return true;
-        }
-        if (matcher.regex && matcher.regex.test(relPath)) {
-          return true;
-        }
-      }
-      return false;
+    const emitProgress = (force = false, currentFile?: string) => {
+      if (!options?.onProgress) return;
+      const now = Date.now();
+      if (!force && now - lastProgressAt < 300) return;
+      lastProgressAt = now;
+      options.onProgress({
+        progress: totalFiles,
+        message: currentFile
+          ? `已流式传输 ${totalFiles} 个文件 (${totalBytes} bytes): ${currentFile}`
+          : `已完成流式传输 ${totalFiles} 个文件 (${totalBytes} bytes)`,
+      });
     };
 
-    const walkDir = (currentDir: string) => {
-      const entries = fs.readdirSync(currentDir);
-      for (const entry of entries) {
-        const fullPath = path.join(currentDir, entry);
-        const relPath = path.relative(params.localPath, fullPath).replace(/\\/g, "/");
+    const tarFlags = useCompress ? "-xzf" : "-xf";
+    const remoteCmd = `mkdir -p '${escapedRemote}' && tar ${tarFlags} - -C '${escapedRemote}'`;
 
-        if (isExcluded(relPath)) {
-          continue;
-        }
-
-        const stat = fs.statSync(fullPath);
-        if (stat.isDirectory()) {
-          pack.entry({ name: relPath, type: "directory", mode: stat.mode });
-          walkDir(fullPath);
-        } else if (stat.isFile()) {
-          totalFiles++;
-          totalBytes += stat.size;
-          const content = fs.readFileSync(fullPath);
-          pack.entry({ name: relPath, size: stat.size, mode: stat.mode, mtime: stat.mtime }, content);
-        }
-      }
-    };
-
-    walkDir(params.localPath);
-    pack.finalize();
-
-    const gzip = zlib.createGzip();
-    const remoteCmd = `mkdir -p '${escapedRemote}' && tar -xzf - -C '${escapedRemote}'`;
+    // 2. 建立远程解压通道并边遍历边流式推送（受背压约束，避免全量读入内存）
+    const MAX_RECURSION_DEPTH = 64;
 
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let gzipStream: zlib.Gzip | undefined;
+      let activeReadStream: fs.ReadStream | undefined;
+
+      const failOnce = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        activeReadStream?.destroy();
+        gzipStream?.destroy();
+        pack.destroy();
+        reject(error);
+      };
+
       conn.client.exec(remoteCmd, (err, stream) => {
         if (err) {
-          return reject(new Error(`创建远程解压通道失败: ${err.message}`));
+          return failOnce(new Error(`创建远程解压通道失败: ${err.message}`));
         }
 
         let stderrOutput = "";
@@ -604,16 +702,116 @@ export class SFTPService {
           exitCode = code;
         });
 
+        stream.on("error", (streamErr: Error) => {
+          failOnce(new Error(`远程解压流异常: ${streamErr.message}`));
+        });
+
         stream.on("close", (code?: number) => {
+          if (settled) return;
           const finalCode = code ?? exitCode ?? 0;
           if (finalCode === 0) {
+            settled = true;
+            emitProgress(true);
             resolve();
           } else {
-            reject(new Error(`远程目录解包失败 (退出码 ${finalCode}): ${stderrOutput}`));
+            failOnce(new Error(`远程目录解包失败 (退出码 ${finalCode}): ${stderrOutput}`));
           }
         });
 
-        pack.pipe(gzip).pipe(stream);
+        if (useCompress) {
+          gzipStream = zlib.createGzip({ level: zlib.constants.Z_BEST_SPEED });
+          gzipStream.on("error", (gzipErr: Error) => failOnce(gzipErr));
+          pack.pipe(gzipStream).pipe(stream);
+        } else {
+          pack.pipe(stream);
+        }
+
+        const walkAndPack = async (currentDir: string, depth: number): Promise<void> => {
+          if (depth > MAX_RECURSION_DEPTH) {
+            throw new Error(`目录递归深度超过安全上限 (${MAX_RECURSION_DEPTH}): ${currentDir}`);
+          }
+
+          const entries = await fs.promises.readdir(currentDir);
+          for (const entryName of entries) {
+            if (settled) return;
+
+            const fullPath = path.join(currentDir, entryName);
+            const relPath = path.relative(params.localPath, fullPath).replace(/\\/g, "/");
+
+            if (this.matchesCompiledGlob(relPath, compiledExcludes)) {
+              continue;
+            }
+
+            // 使用 lstat 防止软链接循环导致的无限递归
+            const stat = await fs.promises.lstat(fullPath);
+            if (stat.isSymbolicLink()) {
+              continue;
+            }
+
+            if (stat.isDirectory()) {
+              const mode = this.resolveTarEntryMode({
+                fullPath,
+                relPath,
+                isDir: true,
+                stat,
+                platform,
+                executableMatchers: compiledExecutables,
+              });
+              pack.entry({ name: relPath, type: "directory", mode });
+              await walkAndPack(fullPath, depth + 1);
+            } else if (stat.isFile()) {
+              totalFiles++;
+              totalBytes += stat.size;
+              const mode = this.resolveTarEntryMode({
+                fullPath,
+                relPath,
+                isDir: false,
+                stat,
+                platform,
+                executableMatchers: compiledExecutables,
+              });
+
+              await new Promise<void>((entryResolve, entryReject) => {
+                const entryStream = pack.entry({
+                  name: relPath,
+                  size: stat.size,
+                  mode,
+                  mtime: stat.mtime,
+                });
+
+                const readStream = fs.createReadStream(fullPath);
+                activeReadStream = readStream;
+
+                const onError = (streamErr: Error) => {
+                  readStream.destroy();
+                  entryStream.destroy();
+                  activeReadStream = undefined;
+                  entryReject(streamErr);
+                };
+
+                readStream.on("error", onError);
+                entryStream.on("error", onError);
+                entryStream.on("finish", () => {
+                  activeReadStream = undefined;
+                  entryResolve();
+                });
+                readStream.pipe(entryStream);
+              });
+
+              emitProgress(totalFiles === 1, relPath);
+            }
+          }
+        };
+
+        walkAndPack(params.localPath, 0)
+          .then(() => {
+            if (!settled) {
+              pack.finalize();
+            }
+          })
+          .catch((walkErr: unknown) => {
+            failOnce(walkErr instanceof Error ? walkErr : new Error(String(walkErr)));
+          });
       });
     });
 

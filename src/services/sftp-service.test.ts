@@ -464,6 +464,211 @@ describe("SFTPService POSIX 远程文件系统服务", () => {
       fs.rmSync(localDestDir, { recursive: true, force: true });
     }
   });
+
+  it("uploadDir 应当默认排除 .git 目录并正确匹配 **/.git/** 等前后缀 glob 规则", async () => {
+    const mockClient = new MockSFTPClient();
+    const mockStream = new PassThrough() as any;
+    mockStream.stderr = new PassThrough();
+    mockClient.exec = vi.fn((_cmd: string, cb: Function) => {
+      cb(null, mockStream);
+      mockStream.on("finish", () => {
+        mockStream.emit("close", 0);
+      });
+      return mockStream;
+    });
+
+    const pool = new ConnectionPool({
+      clientFactory: () => mockClient as any,
+    });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+
+    const tmpDir = path.join(os.tmpdir(), `mcp_upload_git_${Date.now()}`);
+    fs.mkdirSync(path.join(tmpDir, ".git/objects"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, ".git/HEAD"), "ref: refs/heads/main");
+    fs.writeFileSync(path.join(tmpDir, ".git/objects/abc"), "blob");
+    fs.writeFileSync(path.join(tmpDir, "dist/bundle.js"), "console.log(1)");
+    fs.writeFileSync(path.join(tmpDir, "index.ts"), "export const ok = true;");
+
+    try {
+      const service = new SFTPService({ connectionPool: pool });
+      const defaultRes = await service.uploadDir({
+        localPath: tmpDir,
+        remotePath: "/remote/project",
+        excludePatterns: ["**/dist/**"],
+      });
+      // 默认 excludeGit: true 且 **/dist/** 生效，仅 index.ts 被上传
+      expect(defaultRes.totalFiles).toBe(1);
+
+      // 重新准备 mockStream 测试 excludeGit: false 但显式传 **/.git/**
+      const mockStream2 = new PassThrough() as any;
+      mockStream2.stderr = new PassThrough();
+      mockClient.exec = vi.fn((_cmd: string, cb: Function) => {
+        cb(null, mockStream2);
+        mockStream2.on("finish", () => {
+          mockStream2.emit("close", 0);
+        });
+        return mockStream2;
+      });
+
+      const globRes = await service.uploadDir({
+        localPath: tmpDir,
+        remotePath: "/remote/project",
+        excludeGit: false,
+        excludePatterns: ["**/.git/**"],
+      });
+      // **/.git/** 应正确匹配顶层 .git 目录
+      expect(globRes.totalFiles).toBe(2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uploadDir 在 compress 为 false 时应当发送未压缩 tar 流并使用 tar -xf -", async () => {
+    let executedCmd = "";
+    const receivedEntries: string[] = [];
+    const mockClient = new MockSFTPClient();
+    const mockStream = new PassThrough() as any;
+    mockStream.stderr = new PassThrough();
+    mockClient.exec = vi.fn((cmd: string, cb: Function) => {
+      executedCmd = cmd;
+      cb(null, mockStream);
+      const extract = tar.extract();
+      extract.on("entry", (header, stream, next) => {
+        receivedEntries.push(header.name);
+        stream.resume();
+        stream.on("end", next);
+      });
+      extract.on("finish", () => {
+        mockStream.emit("close", 0);
+      });
+      mockStream.pipe(extract);
+      return mockStream;
+    });
+
+    const pool = new ConnectionPool({
+      clientFactory: () => mockClient as any,
+    });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+
+    const tmpDir = path.join(os.tmpdir(), `mcp_upload_raw_${Date.now()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "raw.txt"), "raw tar content");
+
+    try {
+      const service = new SFTPService({ connectionPool: pool });
+      const result = await service.uploadDir({
+        localPath: tmpDir,
+        remotePath: "/remote/raw",
+        compress: false,
+      });
+
+      expect(result.success).toBe(true);
+      expect(executedCmd).toContain("tar -xf - -C '/remote/raw'");
+      expect(receivedEntries).toContain("raw.txt");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uploadDir 在 Windows 平台应当为 *.sh、Shebang 脚本及 executablePatterns 补偿 0o755 权限", async () => {
+    const entryModes = new Map<string, number>();
+    const mockClient = new MockSFTPClient();
+    const mockStream = new PassThrough() as any;
+    mockStream.stderr = new PassThrough();
+    mockClient.exec = vi.fn((_cmd: string, cb: Function) => {
+      cb(null, mockStream);
+      const extract = tar.extract();
+      extract.on("entry", (header, stream, next) => {
+        entryModes.set(header.name, (header.mode ?? 0) & 0o777);
+        stream.resume();
+        stream.on("end", next);
+      });
+      extract.on("finish", () => {
+        mockStream.emit("close", 0);
+      });
+      mockStream.pipe(zlib.createGunzip()).pipe(extract);
+      return mockStream;
+    });
+
+    const pool = new ConnectionPool({
+      clientFactory: () => mockClient as any,
+    });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+
+    const tmpDir = path.join(os.tmpdir(), `mcp_upload_win_mode_${Date.now()}`);
+    fs.mkdirSync(path.join(tmpDir, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "deploy.sh"), "echo deploy");
+    fs.writeFileSync(path.join(tmpDir, "bin/run"), "#!/usr/bin/env bash\necho run");
+    fs.writeFileSync(path.join(tmpDir, "bin/custom-cli"), "binary-like");
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "# docs");
+
+    try {
+      const service = new SFTPService({ connectionPool: pool });
+      await service.uploadDir(
+        {
+          localPath: tmpDir,
+          remotePath: "/remote/app",
+          executablePatterns: ["bin/custom-cli"],
+        },
+        { platform: "win32" }
+      );
+
+      expect(entryModes.get("bin")).toBe(0o755);
+      expect(entryModes.get("deploy.sh")).toBe(0o755);
+      expect(entryModes.get("bin/run")).toBe(0o755);
+      expect(entryModes.get("bin/custom-cli")).toBe(0o755);
+      expect(entryModes.get("README.md")).toBe(0o644);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uploadDir 应当在流式传输过程中触发 onProgress 进度回调", async () => {
+    const mockClient = new MockSFTPClient();
+    const mockStream = new PassThrough() as any;
+    mockStream.stderr = new PassThrough();
+    mockClient.exec = vi.fn((_cmd: string, cb: Function) => {
+      cb(null, mockStream);
+      mockStream.resume();
+      mockStream.on("finish", () => {
+        mockStream.emit("close", 0);
+      });
+      return mockStream;
+    });
+
+    const pool = new ConnectionPool({
+      clientFactory: () => mockClient as any,
+    });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+
+    const tmpDir = path.join(os.tmpdir(), `mcp_upload_progress_${Date.now()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "a.txt"), "aaa");
+    fs.writeFileSync(path.join(tmpDir, "b.txt"), "bbb");
+
+    const progressEvents: Array<{ progress: number; message?: string }> = [];
+
+    try {
+      const service = new SFTPService({ connectionPool: pool });
+      await service.uploadDir(
+        {
+          localPath: tmpDir,
+          remotePath: "/remote/progress",
+        },
+        {
+          onProgress: (info) => {
+            progressEvents.push(info);
+          },
+        }
+      );
+
+      expect(progressEvents.length).toBeGreaterThan(0);
+      expect(progressEvents[progressEvents.length - 1].progress).toBe(2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 
