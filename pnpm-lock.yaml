@@ -10,19 +10,19 @@ importers:
     dependencies:
       '@modelcontextprotocol/sdk':
         specifier: ^1.6.1
-        version: 1.32.0(zod@3.25.76)
+        version: 1.32.2(zod@3.25.76)
       dotenv:
         specifier: ^18.0.7
         version: 18.0.7
       ssh-config:
         specifier: ^5.0.0
-        version: 5.3.0
+        version: 5.3.1
       ssh2:
         specifier: ^1.16.0
         version: 1.17.0
       tar-stream:
         specifier: ^3.1.7
-        version: 3.2.2
+        version: 3.3.0
       zod:
         specifier: ^3.24.2
         version: 3.25.76
@@ -379,8 +379,8 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@modelcontextprotocol/sdk@1.32.0':
-    resolution: {integrity: sha512-8BviX/hK4Gd2eL1KdTwm0gfl4d3wdoErW0Jd00h6nomUAtk6IJk5vwQJc6kfWtJTzN5OEV/lgIiJKI8fiDGAlA==}
+  '@modelcontextprotocol/sdk@1.32.2':
+    resolution: {integrity: sha512-SWsVtH/0vULSQStoZ6xxH2K09Li8fXYTMC64ZeogCdpZ3XSi1eCPOByV1OpuJxuI3OcmHhosDWYyii07tpPsLw==}
     engines: {node: '>=18'}
     peerDependencies:
       '@cfworker/json-schema': ^4.1.1
@@ -1137,8 +1137,8 @@ packages:
     resolution: {integrity: sha512-i5uvt8C3ikiWeNZSVZNWcfZPItFQOsYTUAOkcUPGd8DqDy1uOUikjt5dG+uRlwyvR108Fb9DOd4GvXfT0N2/uQ==}
     engines: {node: '>= 12'}
 
-  ssh-config@5.3.0:
-    resolution: {integrity: sha512-JIsoWax2CAJraGLvhXa4e9zfh+/KzoL6SKxjupQywLjGpuigYsZ+5OVmfZo1mBslxehA8kHWwFQ38eotFoLj6Q==}
+  ssh-config@5.3.1:
+    resolution: {integrity: sha512-uGGsHrbsRLPgk7g1uNAwtzJG+Mo8YdZi3uh3XJ+UCXgPMTl9X5s3jjps7+plNV8oyE6rgUPoDCJKaPtmk9YPVA==}
     engines: {node: '>= 14.18.0'}
 
   ssh2@1.17.0:
@@ -1160,8 +1160,8 @@ packages:
     engines: {node: '>=16 || 14 >=14.17'}
     hasBin: true
 
-  tar-stream@3.2.2:
-    resolution: {integrity: sha512-+8NeqHRjQWH9nYlwo2gamAMImZCVzI4UoEgDpWorBt9OEfppiZn+uSkskzQKPWIZyji/C8fpWO7u69G0DX0tbg==}
+  tar-stream@3.3.0:
+    resolution: {integrity: sha512-rQZZfW2Q4YDCFJyP8KFDG+gfMzcOHaMYq0gb9jzH2gsK0P5qXVpu+UoKE1qaZcs3/R6QVkJr2228nlZoM1V5PA==}
 
   teex@1.0.1:
     resolution: {integrity: sha512-eYE6iEI62Ni1H8oIa7KlDU6uQBtqr4Eajni3wX7rpfXD8ysFx8z0+dri+KWEPWpBsxXfxu58x/0jvTVT1ekOSg==}
@@ -1531,11 +1531,11 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@modelcontextprotocol/sdk@1.32.0(zod@3.25.76)':
+  '@modelcontextprotocol/sdk@1.32.2(zod@3.25.76)':
     dependencies:
       '@hono/node-server': 2.1.3(hono@4.13.12)
       ajv: 8.20.0
-      ajv-formats: 3.0.1(ajv@8.20.0)
+      ajv-formats: 3.0.1
       content-type: 1.0.5
       cors: 2.8.6
       cross-spawn: 7.0.6
@@ -1678,8 +1678,8 @@ snapshots:
 
   acorn@8.18.0: {}
 
-  ajv-formats@3.0.1(ajv@8.20.0):
-    optionalDependencies:
+  ajv-formats@3.0.1:
+    dependencies:
       ajv: 8.20.0
 
   ajv@8.20.0:
@@ -2282,7 +2282,7 @@ snapshots:
 
   source-map@0.7.6: {}
 
-  ssh-config@5.3.0: {}
+  ssh-config@5.3.1: {}
 
   ssh2@1.17.0:
     dependencies:
@@ -2315,7 +2315,7 @@ snapshots:
       tinyglobby: 0.2.17
       ts-interface-checker: 0.1.13
 
-  tar-stream@3.2.2:
+  tar-stream@3.3.0:
     dependencies:
       b4a: 1.9.0
       bare-fs: 4.8.4
