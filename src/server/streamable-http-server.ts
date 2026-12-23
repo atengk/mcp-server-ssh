@@ -27,6 +27,25 @@ import {
 } from "./http-common.js";
 
 /**
+ * 兼容 Node.js 18 运行时：@modelcontextprotocol/sdk 的 WebStandardStreamableHTTPServerTransport
+ * 内部直接调用全局 crypto.randomUUID()，而 Node 18 默认未将 webcrypto 挂载至 globalThis。
+ */
+export function ensureGlobalWebCrypto(): void {
+  if (typeof (globalThis as { crypto?: { randomUUID?: unknown } }).crypto?.randomUUID === "function") {
+    return;
+  }
+  const webCrypto = crypto.webcrypto as unknown as Crypto;
+  Object.defineProperty(globalThis, "crypto", {
+    value:
+      typeof (webCrypto as { randomUUID?: unknown })?.randomUUID === "function"
+        ? webCrypto
+        : { randomUUID: () => crypto.randomUUID() },
+    configurable: true,
+    writable: true,
+  });
+}
+
+/**
  * Streamable HTTP 服务初始化配置选项
  */
 export interface StreamableHttpServerOptions {
@@ -68,6 +87,8 @@ interface ActiveStreamableSession {
 export async function startStreamableHttpServer(
   options: StreamableHttpServerOptions
 ): Promise<RunningStreamableHttpServer> {
+  ensureGlobalWebCrypto();
+
   const host = options.host || "127.0.0.1";
   const targetPort = options.port !== undefined ? options.port : 8000;
   const maxSessions = options.maxSessions ?? DEFAULT_HTTP_MAX_SESSIONS;

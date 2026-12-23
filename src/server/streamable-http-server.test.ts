@@ -12,6 +12,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
+  ensureGlobalWebCrypto,
   startStreamableHttpServer,
   type RunningStreamableHttpServer,
 } from "./streamable-http-server.js";
@@ -232,5 +233,27 @@ describe("Streamable HTTP (/mcp) 传输服务 (ADR-0019)", () => {
       body: initBody,
     });
     expect(r2.status).toBe(503);
+  });
+
+  it("Node 18 兼容垫片 ensureGlobalWebCrypto 在 globalThis.crypto 缺失时应自动补全 randomUUID", () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    try {
+      Object.defineProperty(globalThis, "crypto", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      expect(globalThis.crypto).toBeUndefined();
+
+      ensureGlobalWebCrypto();
+      expect(typeof globalThis.crypto?.randomUUID).toBe("function");
+      expect(globalThis.crypto.randomUUID()).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+      );
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, "crypto", originalDescriptor);
+      }
+    }
   });
 });
