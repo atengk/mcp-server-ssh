@@ -82,7 +82,7 @@ export class FileRotator {
 
     const dir = path.dirname(this.options.filePath);
     if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
 
     if (fs.existsSync(this.options.filePath)) {
@@ -112,8 +112,9 @@ export class FileRotator {
       this.rotate();
     }
 
-    // 追加写入当前主文件
-    fs.appendFileSync(this.options.filePath, data, "utf-8");
+    // 追加写入当前主文件（POSIX 收紧文件权限为仅属主可读写 0o600）
+    fs.appendFileSync(this.options.filePath, data, { encoding: "utf-8", mode: 0o600 });
+    this.ensureSecurePermissions(this.options.filePath);
     this.currentSize += dataBytes;
   }
 
@@ -168,15 +169,30 @@ export class FileRotator {
       }
     }
 
-    // 4. 原子重新创建空主文件，确保物理文件时刻就绪
+    // 4. 原子重新创建空主文件，确保物理文件时刻就绪且权限收紧为 0o600
     try {
-      fs.writeFileSync(filePath, "", "utf-8");
+      fs.writeFileSync(filePath, "", { encoding: "utf-8", mode: 0o600 });
+      this.ensureSecurePermissions(filePath);
     } catch {
       // 容错处理
     }
 
     // 重置当前主文件大小为 0
     this.currentSize = 0;
+  }
+
+  /**
+   * 在 POSIX 平台上尽力收紧审计日志文件权限为 0o600，防止同机其他低权用户窃读审计日志
+   */
+  private ensureSecurePermissions(targetPath: string): void {
+    if (process.platform === "win32") {
+      return;
+    }
+    try {
+      fs.chmodSync(targetPath, 0o600);
+    } catch {
+      // 只读挂载或特殊文件系统忽略 chmod 失败
+    }
   }
 }
 

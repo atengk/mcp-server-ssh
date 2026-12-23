@@ -24,7 +24,25 @@ export const SFTPReadFileParamsSchema = z.object({
   remotePath: posixAbsolutePathSchema.describe("远程文件绝对路径（必须以 '/' 开头）"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
   encoding: z.enum(["utf-8", "ascii"]).default("utf-8").describe("文件文本解码字符集，默认 utf-8"),
-  maxBytes: z.number().int().positive().default(524288).describe("最大读取字节数限制，默认 512KB (524288 字节)，超出则拦截并建议下载"),
+  maxBytes: z.number().int().positive().default(524288).describe("最大读取/返回字节数限制，默认 512KB (524288 字节)"),
+  startLine: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("可选：按行区间流式读取的起始行号（1-based，可突破整文件 512KB 上限但仍限制单次返回 ≤ maxBytes）"),
+  endLine: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("可选：按行区间流式读取的结束行号（1-based，含该行）"),
+  tailLines: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("可选：从文件末尾反向流式读取最后 N 行（适合快速查看超大远端日志尾部）"),
 });
 
 export type SFTPReadFileParams = z.infer<typeof SFTPReadFileParamsSchema>;
@@ -123,17 +141,45 @@ export const SFTPItemSchema = z.object({
 export type SFTPItem = z.infer<typeof SFTPItemSchema>;
 
 /**
- * 远程文本文件差异补丁更新入参 Schema
+ * 单条文件差异补丁编辑项 Schema
+ */
+export const SFTPPatchEditItemSchema = z.object({
+  targetContent: z.string().min(1, "待替换的原文本块不能为空").describe("待查找并替换的精确目标文本块"),
+  replacementContent: z.string().describe("替换后的新文本内容"),
+  allowMultiple: z.boolean().default(false).describe("存在多处匹配时是否全部替换，默认 false"),
+});
+
+/**
+ * 远程文本文件差异补丁更新入参 Schema（支持单块替换、多块原子编辑 edits[] 及 dryRun Diff 预览）
  */
 export const SFTPPatchFileParamsSchema = z.object({
   remotePath: posixAbsolutePathSchema.describe("远程文件绝对路径（必须以 '/' 开头）"),
-  targetContent: z.string().min(1, "待替换的原文本块不能为空").describe("待在远程文件中寻找并替换的精确目标文本块"),
-  replacementContent: z.string().describe("替换后的新文本内容"),
-  allowMultiple: z.boolean().default(false).describe("当目标文本块在文件中存在多处匹配时是否全部替换，默认 false（要求唯一匹配以防误伤）"),
+  targetContent: z
+    .string()
+    .min(1, "待替换的原文本块不能为空")
+    .optional()
+    .describe("单块替换模式：待在远程文件中寻找并替换的精确目标文本块（与 edits 二选一）"),
+  replacementContent: z
+    .string()
+    .optional()
+    .describe("单块替换模式：替换后的新文本内容"),
+  allowMultiple: z
+    .boolean()
+    .default(false)
+    .describe("单块替换模式：存在多处匹配时是否全部替换，默认 false（要求唯一匹配以防误伤）"),
+  edits: z
+    .array(SFTPPatchEditItemSchema)
+    .min(1)
+    .optional()
+    .describe("多块原子替换模式：按序在同一文件内存中执行全部补丁，任意一块未命中则整次事务回滚不写盘"),
+  dryRun: z
+    .boolean()
+    .default(false)
+    .describe("是否仅预演补丁并返回变更预览摘要而不实际回写远程文件，默认 false"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
 });
 
-export type SFTPPatchFileParams = z.infer<typeof SFTPPatchFileParamsSchema>;
+export type SFTPPatchFileParams = z.input<typeof SFTPPatchFileParamsSchema>;
 
 /**
  * 远程目录批量流式上传入参 Schema
@@ -180,8 +226,12 @@ export const SFTPDownloadDirParamsSchema = z.object({
     .boolean()
     .default(true)
     .describe("是否自动探测远程目录下的 .gitignore 规则并转译为 tar 排除参数，默认 true"),
+  compress: z
+    .boolean()
+    .default(true)
+    .describe("是否启用 gzip 压缩流传输，局域网环境下可设为 false 降低远程 CPU 负载，默认 true"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
 });
 
-export type SFTPDownloadDirParams = z.infer<typeof SFTPDownloadDirParamsSchema>;
+export type SFTPDownloadDirParams = z.input<typeof SFTPDownloadDirParamsSchema>;
 

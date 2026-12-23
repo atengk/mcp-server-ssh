@@ -60,5 +60,34 @@ describe("OutputTruncator 输出截断器与 ANSI 过滤", () => {
       expect(result.isTruncated).toBe(true);
       expect(result.originalBytes).toBe(2048);
     });
+
+    it("截断多字节 UTF-8 中文文本时不应在字符中间劈裂产生 U+FFFD 乱码", () => {
+      const customTruncator = new OutputTruncator({ maxBytes: 100, headBytes: 20, tailBytes: 80 });
+      const text = "中文日志开始" + "汉".repeat(100) + "中文日志结束";
+      const result = customTruncator.truncate(text);
+      expect(result.isTruncated).toBe(true);
+      expect(result.text).not.toContain("\uFFFD");
+      expect(result.text).toContain("中文日志开始");
+      expect(result.text).toContain("中文日志结束");
+    });
+
+    it("流式有界采集器 (BoundedOutputStreamCollector) 面对海量分片应保持头尾准确且无 U+FFFD 乱码", () => {
+      const customTruncator = new OutputTruncator({ maxBytes: 2048, headBytes: 256, tailBytes: 1792 });
+      const collector = customTruncator.createStreamCollector();
+      collector.push("HEAD_MARKER_中文头部\n");
+      const filler = Buffer.from("中间高频日志内容中文字段0123456789\n".repeat(40), "utf-8");
+      for (let i = 0; i < 100; i++) {
+        collector.push(filler);
+      }
+      collector.push("\x1B[31mTAIL_MARKER_致命堆栈结尾\x1B[0m");
+
+      const result = collector.finish();
+      expect(result.isTruncated).toBe(true);
+      expect(result.originalBytes).toBeGreaterThan(100_000);
+      expect(result.text).toContain("HEAD_MARKER_中文头部");
+      expect(result.text).toContain("TAIL_MARKER_致命堆栈结尾");
+      expect(result.text).not.toContain("\x1B[31m");
+      expect(result.text).not.toContain("\uFFFD");
+    });
   });
 });

@@ -124,11 +124,63 @@ describe("环境变量集中解析体系 (parseEnv) - 严格治理", () => {
     expect(() => parseEnv({ MCP_SSH_ALLOW_DANGEROUS_COMMANDS: "invalid_val" })).toThrow(/必须为合法的布尔值/);
   });
 
-  it("传输模式 MCP_SSH_TRANSPORT 必须严格为 stdio 或 sse", () => {
+  it("传输模式 MCP_SSH_TRANSPORT 必须严格为 stdio、sse 或 streamable-http", () => {
     expect(parseEnv({ MCP_SSH_TRANSPORT: "sse" }).transport).toBe("sse");
     expect(parseEnv({ MCP_SSH_TRANSPORT: "stdio" }).transport).toBe("stdio");
-    expect(() => parseEnv({ MCP_SSH_TRANSPORT: "http" })).toThrow(/必须为 "stdio" 或 "sse"/);
-    expect(() => parseEnv({ MCP_SSH_TRANSPORT: "websocket" })).toThrow(/必须为 "stdio" 或 "sse"/);
+    expect(parseEnv({ MCP_SSH_TRANSPORT: "streamable-http" }).transport).toBe("streamable-http");
+    expect(() => parseEnv({ MCP_SSH_TRANSPORT: "http" })).toThrow(/必须为 "stdio"、"sse" 或 "streamable-http"/);
+    expect(() => parseEnv({ MCP_SSH_TRANSPORT: "websocket" })).toThrow(/必须为 "stdio"、"sse" 或 "streamable-http"/);
+  });
+
+  it("新增 ADR-0018/0019/0020 规范环境变量解析与严格校验", () => {
+    const defaults = parseEnv({});
+    expect(defaults.hostKeyPolicy).toBe("warn");
+    expect(defaults.securityMode).toBe("standard");
+    expect(defaults.allowNonLoopbackTunnel).toBe(false);
+    expect(defaults.maxConnections).toBe(50);
+    expect(defaults.connectionIdleTimeoutMs).toBe(0);
+    expect(defaults.httpMaxSessions).toBe(50);
+    expect(defaults.httpMaxBodyBytes).toBe(4 * 1024 * 1024);
+
+    const custom = parseEnv({
+      MCP_SSH_TRANSPORT: "streamable-http",
+      MCP_SSH_SERVER_HOST: "0.0.0.0",
+      MCP_SSH_AUTH_TOKEN: "top-secret-token",
+      MCP_SSH_HOST_KEY_POLICY: "strict",
+      MCP_SSH_KNOWN_HOSTS_PATH: "/etc/ssh/known_hosts",
+      MCP_SSH_SECURITY_MODE: "readonly",
+      MCP_SSH_SAFETY_RULES_PATH: "/etc/mcp/rules.json",
+      MCP_SSH_LOCAL_ROOTS: "/data/a, /data/b, /data/a",
+      MCP_SSH_TUNNEL_ALLOW_NON_LOOPBACK: "true",
+      MCP_SSH_MAX_CONNECTIONS: "20",
+      MCP_SSH_CONNECTION_IDLE_TIMEOUT_MS: "60000",
+      MCP_SSH_HTTP_MAX_SESSIONS: "10",
+      MCP_SSH_HTTP_MAX_BODY_BYTES: "1048576",
+    });
+
+    expect(custom.transport).toBe("streamable-http");
+    expect(custom.hostKeyPolicy).toBe("strict");
+    expect(custom.knownHostsPath).toBe("/etc/ssh/known_hosts");
+    expect(custom.securityMode).toBe("readonly");
+    expect(custom.safetyRulesPath).toBe("/etc/mcp/rules.json");
+    expect(custom.localRoots).toEqual(["/data/a", "/data/b"]);
+    expect(custom.allowNonLoopbackTunnel).toBe(true);
+    expect(custom.maxConnections).toBe(20);
+    expect(custom.connectionIdleTimeoutMs).toBe(60000);
+    expect(custom.httpMaxSessions).toBe(10);
+    expect(custom.httpMaxBodyBytes).toBe(1048576);
+
+    // streamable-http 非回环无 Token 同样触发 Fail-Closed 熔断
+    expect(() =>
+      parseEnv({
+        MCP_SSH_TRANSPORT: "streamable-http",
+        MCP_SSH_SERVER_HOST: "0.0.0.0",
+      })
+    ).toThrow(/安全熔断/);
+
+    // 非法枚举值熔断
+    expect(() => parseEnv({ MCP_SSH_HOST_KEY_POLICY: "trust-all" })).toThrow(/MCP_SSH_HOST_KEY_POLICY/);
+    expect(() => parseEnv({ MCP_SSH_SECURITY_MODE: "permissive" })).toThrow(/MCP_SSH_SECURITY_MODE/);
   });
 
   it("非法的端口号或数字应抛出语义明确的异常", () => {

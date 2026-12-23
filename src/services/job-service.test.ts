@@ -200,4 +200,28 @@ describe("JobService 脱机后台作业服务", () => {
 
     expect(cleanResult.cleanedCount).toBe(1);
   });
+
+  it("startJob 必须经过 SafetyGuard 阻断高危命令，且严防 jobId / signal / env 键名命令注入", async () => {
+    const mockExecService = {
+      execute: vi.fn(),
+    } as unknown as ExecService;
+
+    const jobService = new JobService({ execService: mockExecService });
+
+    // 高危命令绕过拦截
+    await expect(jobService.startJob({ command: "rm -rf /" })).rejects.toThrow(/安全守卫阻断/);
+    // 非法 env 键名注入拦截
+    await expect(
+      jobService.startJob({ command: "echo ok", env: { "FOO;id": "1" } })
+    ).rejects.toThrow(/非法的作业环境变量键名/);
+    // 非法 jobId 路径穿越与注入拦截
+    await expect(jobService.getJobStatus({ jobId: "../../etc" })).rejects.toThrow(/非法的作业标识符/);
+    await expect(jobService.cleanJobs({ jobId: "$(id)" })).rejects.toThrow(/非法的作业标识符/);
+    // 非法信号命令注入拦截
+    await expect(
+      jobService.killJob({ jobId: "job_valid_1", signal: "9; rm -rf /" as any })
+    ).rejects.toThrow(/非法的进程信号/);
+
+    expect(mockExecService.execute).not.toHaveBeenCalled();
+  });
 });

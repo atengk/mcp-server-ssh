@@ -1,58 +1,38 @@
 /**
  * 基于 Node 原生 HTTP 的轻量 MCP SSE 协议传输服务
  *
+ * 具备常数时间鉴权、Fail-Closed 外部暴露熔断、Origin 白名单、并发会话上限、
+ * 请求体体积限制与会话级隔离资源回收回调 (ADR-0017 / ADR-0019)。
+ *
  * @author Ateng
  * @since 2026-10-04
  */
 
-import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { assertFailClosedBinding, isLoopbackHost } from "../security/target-guard.js";
+import {
+  applyCorsHeaders,
+  DEFAULT_HTTP_MAX_BODY_BYTES,
+  DEFAULT_HTTP_MAX_SESSIONS,
+  extractToken,
+  PayloadTooLargeError,
+  readRequestBodyWithLimit,
+  unwrapManagedServer,
+  verifyAuthToken,
+  type ManagedSessionServer,
+} from "./http-common.js";
 
-/**
- * 使用常数时间比对验证身份鉴权令牌，防御时序侧信道攻击 (ADR-0017)
- *
- * 通过双重 SHA-256 哈希确保输入被压缩为固定 32 字节后调用 crypto.timingSafeEqual
- *
- * @param providedToken 客户端请求携带的 Token
- * @param expectedToken 服务端配置的期望 Token
- * @return 令牌一致时返回 true，否则返回 false
- */
-export function verifyAuthToken(providedToken: string | undefined, expectedToken: string): boolean {
-  if (!providedToken || typeof providedToken !== "string") {
-    return false;
-  }
-  const hashProvided = crypto.createHash("sha256").update(providedToken).digest();
-  const hashExpected = crypto.createHash("sha256").update(expectedToken).digest();
-  return crypto.timingSafeEqual(hashProvided, hashExpected);
-}
-
-/**
- * 从 HTTP 请求头或 URL 查询参数中提取 Bearer / Query Token
- *
- * @param req HTTP 入站请求
- * @param parsedUrl 解析后的 URL 对象
- * @return 提取到的 Token 字符串，未携带时返回 undefined
- */
-export function extractToken(req: IncomingMessage, parsedUrl: URL): string | undefined {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.trim().toLowerCase().startsWith("bearer ")) {
-    return authHeader.trim().slice(7).trim();
-  }
-  const queryToken = parsedUrl.searchParams.get("token");
-  if (queryToken && queryToken.trim() !== "") {
-    return queryToken.trim();
-  }
-  return undefined;
-}
+export { assertFailClosedBinding, extractToken, isLoopbackHost, verifyAuthToken };
+export type { ManagedSessionServer };
 
 /**
  * SSE 服务初始化配置选项
  */
 export interface SSEServerOptions {
   server?: McpServer;
-  serverFactory?: () => McpServer;
+  serverFactory?: () => McpServer | ManagedSessionServer;
   host?: string;
   port?: number;
   serviceVersion?: string;
@@ -64,6 +44,14 @@ export interface SSEServerOptions {
    * 允许跨域请求的来源 Origin 白名单列表 (ADR-0017)
    */
   allowedOrigins?: string[];
+  /**
+   * 最大并发活跃 SSE 会话上限 (ADR-0019，默认 50)
+   */
+  maxSessions?: number;
+  /**
+   * POST /message 单次请求体最大字节上限 (ADR-0019，默认 4MB)
+   */
+  maxBodyBytes?: number;
 }
 
 /**
@@ -77,30 +65,6 @@ export interface RunningSSEServer {
 }
 
 /**
- * 根据 Origin 白名单安全写入 CORS 标头 (彻底废除通配符 *) (ADR-0017)
- *
- * @param req HTTP 请求对象
- * @param res HTTP 响应对象
- * @param allowedOrigins 允许的来源白名单
- */
-function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, allowedOrigins?: string[]): void {
-  const origin = req.headers.origin;
-  if (!origin || !allowedOrigins || allowedOrigins.length === 0) {
-    return;
-  }
-  if (allowedOrigins.includes(origin)) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-    res.setHeader("Vary", "Origin");
-  }
-}
-
-import { assertFailClosedBinding, isLoopbackHost } from "../security/target-guard.js";
-export { assertFailClosedBinding, isLoopbackHost };
-
-/**
  * 创建并启动 MCP SSE HTTP 服务器
  *
  * @param options SSE 启动参数
@@ -109,7 +73,8 @@ export { assertFailClosedBinding, isLoopbackHost };
 export async function startSSEServer(options: SSEServerOptions): Promise<RunningSSEServer> {
   const host = options.host || "127.0.0.1";
   const targetPort = options.port !== undefined ? options.port : 8000;
-  const version = options.serviceVersion || "1.1.0";
+  const maxSessions = options.maxSessions ?? DEFAULT_HTTP_MAX_SESSIONS;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_HTTP_MAX_BODY_BYTES;
 
   // 外部网络绑定强制熔断 (Fail-Closed) 与本地回环告警 (ADR-0017)
   assertFailClosedBinding(host, options.authToken);
@@ -119,9 +84,34 @@ export async function startSSEServer(options: SSEServerOptions): Promise<Running
     );
   }
 
-  // 活跃会话与专属 MCP Server 实例管理器
+  // 活跃会话与专属 MCP Server 实例及隔离资源回收句柄
   const activeTransports = new Map<string, SSEServerTransport>();
-  const activeServers = new Map<string, McpServer>();
+  const activeServers = new Map<string, ManagedSessionServer>();
+  const keepaliveTimers = new Map<string, NodeJS.Timeout>();
+
+  const cleanupSession = async (sessionId: string): Promise<void> => {
+    const timer = keepaliveTimers.get(sessionId);
+    if (timer) {
+      clearInterval(timer);
+      keepaliveTimers.delete(sessionId);
+    }
+    activeTransports.delete(sessionId);
+    const managed = activeServers.get(sessionId);
+    activeServers.delete(sessionId);
+
+    if (managed) {
+      if (managed.cleanup) {
+        try {
+          await managed.cleanup();
+        } catch {}
+      }
+      if (options.serverFactory) {
+        try {
+          await managed.server.close();
+        } catch {}
+      }
+    }
+  };
 
   const httpServer = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
     applyCorsHeaders(req, res, options.allowedOrigins);
@@ -158,37 +148,47 @@ export async function startSSEServer(options: SSEServerOptions): Promise<Running
 
     // 4. 建立 SSE 长轮询事件流端点 (/sse)
     if (pathname === "/sse" && req.method === "GET") {
+      if (activeTransports.size >= maxSessions) {
+        res.writeHead(503, { "Content-Type": "text/plain" });
+        res.end(`Service Unavailable: 已达到最大并发网络会话上限 (${maxSessions})`);
+        return;
+      }
+
       try {
         const transport = new SSEServerTransport("/message", res);
         const sessionId = transport.sessionId;
 
-        // 优先使用工厂函数动态创建会话专属的 McpServer 实例以支持多客户端并发隔离
-        const sessionServer = options.serverFactory
-          ? options.serverFactory()
-          : options.server;
+        const managed: ManagedSessionServer | undefined = options.serverFactory
+          ? unwrapManagedServer(options.serverFactory())
+          : options.server
+          ? { server: options.server }
+          : undefined;
 
-        if (!sessionServer) {
+        if (!managed) {
           throw new Error("启动 SSE 服务失败：未提供 server 或 serverFactory 实例");
         }
 
         activeTransports.set(sessionId, transport);
-        activeServers.set(sessionId, sessionServer);
+        activeServers.set(sessionId, managed);
+
+        // SSE 心跳注释帧保活（25s），防止反向代理或负载均衡器因空闲强掐长连接
+        const keepalive = setInterval(() => {
+          if (!res.writableEnded) {
+            try {
+              res.write(": keepalive\n\n");
+            } catch {}
+          }
+        }, 25_000);
+        if (typeof keepalive.unref === "function") {
+          keepalive.unref();
+        }
+        keepaliveTimers.set(sessionId, keepalive);
 
         transport.onclose = async () => {
-          activeTransports.delete(sessionId);
-          const serverToClose = activeServers.get(sessionId);
-          activeServers.delete(sessionId);
-          if (serverToClose && options.serverFactory) {
-            try {
-              await serverToClose.close();
-            } catch {
-              // 忽略单个关闭异常
-            }
-          }
+          await cleanupSession(sessionId);
         };
 
-        // 挂载至会话专属 MCP Server (Server.connect 会在内部自动调用 transport.start())
-        await sessionServer.connect(transport);
+        await managed.server.connect(transport);
       } catch (err) {
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "text/plain" });
@@ -198,7 +198,7 @@ export async function startSSEServer(options: SSEServerOptions): Promise<Running
       return;
     }
 
-    // 5. 接收客户端 JSON-RPC 消息端点 (/message)
+    // 5. 接收客户端 JSON-RPC 消息端点 (/message) — 使用流式字节上限守卫兼容 Content-Length 与 Transfer-Encoding: chunked
     if (pathname === "/message" && req.method === "POST") {
       const sessionId = parsedUrl.searchParams.get("sessionId");
       if (!sessionId || !activeTransports.has(sessionId)) {
@@ -207,9 +207,24 @@ export async function startSSEServer(options: SSEServerOptions): Promise<Running
         return;
       }
 
+      let parsedBody: unknown;
+      try {
+        const rawBody = await readRequestBodyWithLimit(req, maxBodyBytes);
+        parsedBody = rawBody.trim().length > 0 ? JSON.parse(rawBody) : undefined;
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          res.writeHead(413, { "Content-Type": "text/plain" });
+          res.end(`Payload Too Large: ${err.message}`);
+          return;
+        }
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Bad Request: Invalid JSON payload");
+        return;
+      }
+
       const transport = activeTransports.get(sessionId)!;
       try {
-        await transport.handlePostMessage(req, res);
+        await transport.handlePostMessage(req, res, parsedBody);
       } catch (err) {
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "text/plain" });
@@ -238,29 +253,34 @@ export async function startSSEServer(options: SSEServerOptions): Promise<Running
 
   // 优雅停机控制器
   const close = async (): Promise<void> => {
-    // 1. 关闭所有活跃 SSE 传输连接
-    for (const [id, transport] of activeTransports.entries()) {
+    for (const timer of keepaliveTimers.values()) {
+      clearInterval(timer);
+    }
+    keepaliveTimers.clear();
+
+    const transportList = Array.from(activeTransports.values());
+    activeTransports.clear();
+    for (const transport of transportList) {
       try {
         await transport.close();
-      } catch {
-        // 忽略单个关闭异常
-      }
+      } catch {}
     }
-    activeTransports.clear();
 
-    // 2. 关闭所有专属 McpServer 实例
-    for (const [id, s] of activeServers.entries()) {
+    const sessionEntries = Array.from(activeServers.values());
+    activeServers.clear();
+    for (const managed of sessionEntries) {
+      if (managed.cleanup) {
+        try {
+          await managed.cleanup();
+        } catch {}
+      }
       if (options.serverFactory) {
         try {
-          await s.close();
-        } catch {
-          // 忽略关闭异常
-        }
+          await managed.server.close();
+        } catch {}
       }
     }
-    activeServers.clear();
 
-    // 3. 强制关闭空闲及长连接并终止 HTTP 监听
     if (typeof httpServer.closeAllConnections === "function") {
       httpServer.closeAllConnections();
     }

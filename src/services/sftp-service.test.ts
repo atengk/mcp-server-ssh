@@ -669,6 +669,188 @@ describe("SFTPService POSIX 远程文件系统服务", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("readFile 应当支持大文件流式 startLine/endLine 区间读取与 tailLines 尾部反向读取", async () => {
+    const mockClient = new MockSFTPClient();
+    // 构造 1000 行大文本 (> 60KB，用小 maxBytes 测试突破整文件限制但仍限制单次返回)
+    const lines = Array.from({ length: 1000 }, (_, i) => `line-${i + 1}: log-payload-${"x".repeat(60)}`);
+    const fullBuf = Buffer.from(lines.join("\n") + "\n", "utf-8");
+
+    mockClient.mockSftp.stat = vi.fn((_p: string, cb: Function) => {
+      cb(null, createMockAttrs(false, fullBuf.length));
+    });
+    (mockClient.mockSftp as any).createReadStream = vi.fn(
+      (_p: string, opts?: { start?: number; end?: number }) => {
+        const pt = new PassThrough();
+        const slice =
+          opts?.start !== undefined
+            ? fullBuf.subarray(opts.start, opts.end !== undefined ? opts.end + 1 : undefined)
+            : fullBuf;
+        setImmediate(() => {
+          pt.end(slice);
+        });
+        return pt;
+      }
+    );
+
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+    const service = new SFTPService({ connectionPool: pool });
+
+    // 未指定行区间时超过 maxBytes(4096) 必须拒绝
+    await expect(service.readFile({ remotePath: "/big.log", maxBytes: 4096 })).rejects.toThrow(
+      /超出最大读取限制/
+    );
+
+    // tailLines=3 突破整文件限制精准取最后 3 行
+    const tailRes = await service.readFile({
+      remotePath: "/big.log",
+      tailLines: 3,
+      maxBytes: 4096,
+    });
+    expect(tailRes.content).toContain("line-998:");
+    expect(tailRes.content).toContain("line-1000:");
+    expect(tailRes.content).not.toContain("line-997:");
+
+    // startLine=10, endLine=12 流式按行区间精准读取
+    const rangeRes = await service.readFile({
+      remotePath: "/big.log",
+      startLine: 10,
+      endLine: 12,
+      maxBytes: 4096,
+    });
+    expect(rangeRes.content.split("\n")).toHaveLength(3);
+    expect(rangeRes.content).toContain("line-10:");
+    expect(rangeRes.content).toContain("line-12:");
+  });
+
+  it("patchFile 应当支持多块原子 edits[] 与 dryRun Diff 预览且不写盘", async () => {
+    const mockClient = new MockSFTPClient();
+    mockClient.mockSftp.readFile = vi.fn((_p: string, cb: Function) => {
+      cb(null, Buffer.from("host=127.0.0.1\nport=8000\nmode=dev\n"));
+    });
+    mockClient.mockSftp.stat = vi.fn((_p: string, cb: Function) => {
+      cb(null, createMockAttrs(false, 40));
+    });
+
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+    const service = new SFTPService({ connectionPool: pool });
+
+    // dryRun 预演
+    const dryRes = await service.patchFile({
+      remotePath: "/app/.env",
+      dryRun: true,
+      edits: [
+        { targetContent: "port=8000", replacementContent: "port=9000", allowMultiple: false },
+        { targetContent: "mode=dev", replacementContent: "mode=prod", allowMultiple: false },
+      ],
+    });
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.matchesReplaced).toBe(2);
+    expect(dryRes.diffPreview).toContain("- port=8000");
+    expect(dryRes.diffPreview).toContain("+ mode=prod");
+    expect(mockClient.mockSftp.writeFile).not.toHaveBeenCalled();
+
+    // 真实原子多块写盘
+    const applyRes = await service.patchFile({
+      remotePath: "/app/.env",
+      edits: [
+        { targetContent: "port=8000", replacementContent: "port=9000", allowMultiple: false },
+        { targetContent: "mode=dev", replacementContent: "mode=prod", allowMultiple: false },
+      ],
+    });
+    expect(applyRes.matchesReplaced).toBe(2);
+    expect(mockClient.mockSftp.files.get("/app/.env")).toBe("host=127.0.0.1\nport=9000\nmode=prod\n");
+  });
+
+  it("downloadDir 应当拦截恶意 Tar Slip (../ 越界写) 并阻断宿主机路径逃逸", async () => {
+    const mockClient = new MockSFTPClient();
+    mockClient.exec = vi.fn((_cmd: string, cb: Function) => {
+      const stream = new PassThrough() as any;
+      stream.stderr = new PassThrough();
+      cb(null, stream);
+
+      const pack = tar.pack();
+      const gzip = zlib.createGzip();
+      pack.pipe(gzip).pipe(stream);
+      pack.entry({ name: "../../evil_tar_slip.txt" }, "pwned");
+      pack.finalize();
+      return stream;
+    });
+
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-tarslip-"));
+    const targetSub = path.join(tmpDir, "safe");
+
+    try {
+      const service = new SFTPService({ connectionPool: pool });
+      await expect(
+        service.downloadDir({
+          remotePath: "/remote/dir",
+          localPath: targetSub,
+          useGitignore: false,
+        })
+      ).rejects.toThrow(/Tar Slip/);
+      expect(fs.existsSync(path.join(tmpDir, "evil_tar_slip.txt"))).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("remove 应当阻断关键系统路径删除，且递归删除遇软链接只 unlink 绝不跟随目标目录", async () => {
+    const mockClient = new MockSFTPClient();
+    (mockClient.mockSftp as any).lstat = vi.fn((p: string, cb: Function) => {
+      if (p === "/tmp/work") {
+        cb(null, createMockAttrs(true, 4096));
+      } else if (p === "/tmp/work/link_to_etc") {
+        cb(null, {
+          ...createMockAttrs(true, 10),
+          isSymbolicLink: () => true,
+          isDirectory: () => false,
+        });
+      } else {
+        cb(new Error("not found"));
+      }
+    });
+    mockClient.mockSftp.readdir = vi.fn((p: string, cb: Function) => {
+      if (p === "/tmp/work") {
+        cb(null, [{ filename: "link_to_etc", attrs: createMockAttrs(false, 10) }]);
+      } else {
+        cb(new Error("should never readdir symlink target"));
+      }
+    });
+
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+    const service = new SFTPService({ connectionPool: pool });
+
+    await expect(service.remove({ remotePath: "/", recursive: true })).rejects.toThrow(/受保护的系统关键路径/);
+    await expect(service.remove({ remotePath: "/etc/nginx", recursive: true })).rejects.toThrow(/核心系统/);
+
+    await service.remove({ remotePath: "/tmp/work", recursive: true });
+    expect(mockClient.mockSftp.unlink).toHaveBeenCalledWith("/tmp/work/link_to_etc", expect.any(Function));
+    expect(mockClient.mockSftp.rmdir).toHaveBeenCalledWith("/tmp/work", expect.any(Function));
+  });
+
+  it("网络模式下未配置 Local Path Sandbox 时应 Fail-Closed 禁止本地 upload/download", async () => {
+    const mockClient = new MockSFTPClient();
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+
+    const service = new SFTPService({
+      connectionPool: pool,
+      localPathSandbox: { isNetworkTransport: true },
+    });
+
+    await expect(
+      service.upload({ localPath: path.resolve("package.json"), remotePath: "/tmp/a" })
+    ).rejects.toThrow(/MCP_SSH_LOCAL_ROOTS/);
+    await expect(
+      service.download({ remotePath: "/etc/hosts", localPath: path.resolve("dist/x.tmp") })
+    ).rejects.toThrow(/MCP_SSH_LOCAL_ROOTS/);
+  });
 });
 
 

@@ -206,11 +206,12 @@ export function parseHostPort(target: string): { host: string; port?: number } {
   }
 
   const lastColonIndex = trimmed.lastIndexOf(":");
-  if (lastColonIndex > 0) {
+  const firstColonIndex = trimmed.indexOf(":");
+  if (lastColonIndex > 0 && lastColonIndex === firstColonIndex) {
     const possiblePortStr = trimmed.slice(lastColonIndex + 1);
     const parsedPort = Number.parseInt(possiblePortStr, 10);
-    // 排除纯 IPv6 (含有多个冒号)
-    if (!Number.isNaN(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 && !trimmed.includes("::")) {
+    // 仅在恰含单个冒号时拆解 host:port，完整排除任意格式纯 IPv6（含无 :: 的完整 8 段 IPv6）
+    if (!Number.isNaN(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 && /^\d+$/.test(possiblePortStr)) {
       return { host: trimmed.slice(0, lastColonIndex), port: parsedPort };
     }
   }
@@ -335,11 +336,11 @@ export interface ConnectionTargetValidationOptions {
 }
 
 /**
- * 校验出站连接目标合法性，阻止未授权动态建连与跳板渗透
+ * 校验出站连接目标合法性，阻止未授权动态建连与跳板渗透（支持多跳链式 ProxyJump）
  *
  * @param targetHost 目标主机
  * @param targetPort 目标端口
- * @param jumpHost 可选的 ProxyJump 跳板机
+ * @param jumpHost 可选的 ProxyJump 跳板机（支持逗号分隔多跳字符串或结构化对象）
  * @param options 安全配置选项
  * @throws 当建连被管理员禁用或未命中目标白名单时抛出异常
  */
@@ -364,14 +365,100 @@ export function validateConnectionTarget(
       );
     }
 
-    // 3. 跳板机 (ProxyJump) 级联白名单守卫校验
+    // 3. 跳板机 (ProxyJump) 级联白名单守卫校验（支持逗号分隔多跳链）
     if (jumpHost) {
-      const { host: jHost, port: jPort } = parseJumpTarget(jumpHost);
-      if (!isTargetAllowed(jHost, jPort, options.allowedTargets)) {
-        throw new Error(
-          `[mcp-server-ssh] 安全拦截: 跳板机 (ProxyJump) ${jHost}:${jPort} 未包含在允许的目标白名单 (Target Allowlist) 中`
-        );
+      const hops =
+        typeof jumpHost === "string"
+          ? jumpHost
+              .split(",")
+              .map((h) => h.trim())
+              .filter(Boolean)
+              .map((h) => parseJumpTarget(h))
+          : [parseJumpTarget(jumpHost)];
+
+      for (const { host: jHost, port: jPort } of hops) {
+        if (!isTargetAllowed(jHost, jPort, options.allowedTargets)) {
+          throw new Error(
+            `[mcp-server-ssh] 安全拦截: 跳板机 (ProxyJump) ${jHost}:${jPort} 未包含在允许的目标白名单 (Target Allowlist) 中`
+          );
+        }
       }
     }
+  }
+}
+
+/**
+ * 端口转发隧道端点安全校验选项 (ADR-0019)
+ */
+export interface TunnelEndpointValidationOptions {
+  /** 允许的远端目标白名单规则 */
+  allowedTargets?: string[];
+  /** 是否允许隧道绑定或暴露非回环地址（默认 false） */
+  allowNonLoopbackTunnel?: boolean;
+}
+
+/**
+ * 校验端口转发隧道的本地/远端端点合法性，防范非回环暴露与反向 SSRF (ADR-0019)
+ *
+ * @param params 隧道类型及本地/远端地址
+ * @param options 安全校验选项
+ * @throws 当违反回环约束或超出 Target Allowlist 时抛出安全异常
+ */
+export function validateTunnelEndpoints(
+  params: {
+    type: "local" | "remote" | "socks5";
+    localHost: string;
+    remoteHost: string;
+    remotePort?: number;
+  },
+  options?: TunnelEndpointValidationOptions
+): void {
+  const allowNonLoopback = options?.allowNonLoopbackTunnel === true;
+
+  // 1. 本地监听/本地回连地址默认强制仅限回环（防 0.0.0.0 局域网无认证暴露及 -R 反向 SSRF 探测云元数据）
+  if (!allowNonLoopback && !isLoopbackHost(params.localHost)) {
+    throw new Error(
+      `[mcp-server-ssh] 安全拦截: ${params.type} 隧道的 localHost (${params.localHost}) 必须为回环地址 (127.0.0.1 / ::1)。如需放开非回环绑定，请显式配置 MCP_SSH_TUNNEL_ALLOW_NON_LOOPBACK=true`
+    );
+  }
+
+  // 2. -R 反向转发的远端绑定地址同样默认强制回环，防止将本地服务直接暴露至远端公网网卡
+  if (params.type === "remote" && !allowNonLoopback && !isLoopbackHost(params.remoteHost)) {
+    throw new Error(
+      `[mcp-server-ssh] 安全拦截: remote (-R) 隧道的 remoteHost (${params.remoteHost}) 默认仅允许绑定远端回环地址。如需在远端监听非回环网卡，请显式配置 MCP_SSH_TUNNEL_ALLOW_NON_LOOPBACK=true`
+    );
+  }
+
+  // 3. -L 本地正向转发的远端目标受 Target Allowlist 约束（指向远端本机回环时豁免，内网横向目标必校验）
+  if (
+    params.type === "local" &&
+    options?.allowedTargets &&
+    options.allowedTargets.length > 0 &&
+    !isLoopbackHost(params.remoteHost)
+  ) {
+    const port = params.remotePort ?? 0;
+    if (!isTargetAllowed(params.remoteHost, port, options.allowedTargets)) {
+      throw new Error(
+        `[mcp-server-ssh] 安全拦截: 隧道远端目标 ${params.remoteHost}:${port} 未包含在允许的目标白名单 (Target Allowlist) 中`
+      );
+    }
+  }
+}
+
+/**
+ * 校验 SOCKS5 动态代理单次目标请求是否在目标白名单内 (ADR-0019)
+ */
+export function validateSocks5Target(
+  destHost: string,
+  destPort: number,
+  allowedTargets?: string[]
+): void {
+  if (!allowedTargets || allowedTargets.length === 0) {
+    return;
+  }
+  if (!isTargetAllowed(destHost, destPort, allowedTargets)) {
+    throw new Error(
+      `[mcp-server-ssh] 安全拦截: SOCKS5 动态转发目标 ${destHost}:${destPort} 未包含在允许的目标白名单 (Target Allowlist) 中`
+    );
   }
 }

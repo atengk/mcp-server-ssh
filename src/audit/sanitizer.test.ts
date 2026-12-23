@@ -118,6 +118,36 @@ describe("敏感凭据脱敏引擎 (Credential Sanitizer) - ADR-0014", () => {
       expect(sanitizeCommand("ps aux | grep node")).toBe("ps aux | grep node");
       expect(sanitizeCommand("cat /etc/os-release")).toBe("cat /etc/os-release");
     });
+
+    it("应当擦除紧贴式 mysql -pSECRET、PGPASSWORD、Authorization 标头与 URL 内嵌凭据", () => {
+      expect(sanitizeCommand("mysql -uroot -pSecret123 mydb")).toBe("mysql -uroot -p[REDACTED] mydb");
+      expect(sanitizeCommand("PGPASSWORD=dbpass psql -U postgres")).toBe("PGPASSWORD=[REDACTED] psql -U postgres");
+      expect(sanitizeCommand("curl -H 'Authorization: Bearer eyJabc.def.ghi' https://api.test")).toBe(
+        "curl -H 'Authorization: Bearer [REDACTED]' https://api.test"
+      );
+      expect(sanitizeCommand("git clone https://alice:myPass99@github.com/org/repo.git")).toBe(
+        "git clone https://alice:[REDACTED]@github.com/org/repo.git"
+      );
+      expect(sanitizeCommand("curl https://host/sse?token=secret123&foo=bar")).toBe(
+        "curl https://host/sse?token=[REDACTED]&foo=bar"
+      );
+    });
+
+    it("应当脱敏 PTY input 并将 sftp 写文件/补丁正文替换为 SHA-256 安全摘要", () => {
+      const sanitized = sanitizeParams({
+        input: "export DB_PASSWORD=topsecret\n",
+        content: "DATABASE_URL=postgres://admin:12345@db/prod",
+        targetContent: "old secret",
+        replacementContent: "new secret",
+      }) as any;
+
+      expect(sanitized.input).toBe("export DB_PASSWORD=[REDACTED]\n");
+      expect(sanitized.content.redacted).toBe(true);
+      expect(sanitized.content.bytes).toBeGreaterThan(0);
+      expect(sanitized.content.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(sanitized.targetContent.redacted).toBe(true);
+      expect(sanitized.replacementContent.redacted).toBe(true);
+    });
   });
 });
 

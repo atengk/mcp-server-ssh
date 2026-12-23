@@ -31,10 +31,35 @@ export const SSHJobStartResultSchema = z.object({
 export type SSHJobStartResult = z.infer<typeof SSHJobStartResultSchema>;
 
 /**
+ * 合法后台作业 ID 格式校验（防范路径穿越与 Shell 命令注入）
+ */
+export const JOB_ID_REGEX = /^job_[A-Za-z0-9_-]{1,64}$/;
+
+const jobIdSchema = z
+  .string()
+  .regex(JOB_ID_REGEX, "作业标识符格式非法，必须以 job_ 开头且仅包含字母、数字、下划线或连字符");
+
+/**
+ * 允许下发的 POSIX 进程信号白名单枚举
+ */
+export const ALLOWED_JOB_SIGNALS = [
+  "SIGTERM",
+  "SIGKILL",
+  "SIGINT",
+  "SIGHUP",
+  "SIGUSR1",
+  "SIGUSR2",
+  "SIGSTOP",
+  "SIGCONT",
+] as const;
+
+export const JobSignalEnum = z.enum(ALLOWED_JOB_SIGNALS);
+
+/**
  * 查询脱机后台作业状态入参 Schema
  */
 export const SSHJobStatusParamsSchema = z.object({
-  jobId: z.string().min(1, "作业标识符不能为空").describe("待查询的后台作业 ID"),
+  jobId: jobIdSchema.describe("待查询的后台作业 ID"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
 });
 
@@ -63,7 +88,7 @@ export type SSHJobStatusResult = z.infer<typeof SSHJobStatusResultSchema>;
  * 分段读取脱机后台作业日志入参 Schema
  */
 export const SSHJobLogsParamsSchema = z.object({
-  jobId: z.string().min(1, "作业标识符不能为空").describe("目标后台作业 ID"),
+  jobId: jobIdSchema.describe("目标后台作业 ID"),
   offsetLines: z.number().int().nonnegative().default(0).describe("从第几行开始读取（0-indexed，用于分页与增量拉取），默认 0"),
   maxLines: z.number().int().positive().default(200).describe("本次读取的最大行数，默认 200 行"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
@@ -87,8 +112,8 @@ export type SSHJobLogsResult = z.infer<typeof SSHJobLogsResultSchema>;
  * 终止脱机后台作业入参 Schema
  */
 export const SSHJobKillParamsSchema = z.object({
-  jobId: z.string().min(1, "作业标识符不能为空").describe("待终止的目标作业 ID"),
-  signal: z.string().default("SIGTERM").describe("发送的终止信号（如 SIGTERM 或 SIGKILL），默认 SIGTERM"),
+  jobId: jobIdSchema.describe("待终止的目标作业 ID"),
+  signal: JobSignalEnum.default("SIGTERM").describe("发送的终止信号（仅允许标准 POSIX 信号白名单），默认 SIGTERM"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
 });
 
@@ -109,7 +134,7 @@ export type SSHJobKillResult = z.infer<typeof SSHJobKillResultSchema>;
  * 清理脱机后台作业工作空间入参 Schema
  */
 export const SSHJobCleanParamsSchema = z.object({
-  jobId: z.string().optional().describe("若指定则清理特定作业的工作空间；若未指定则批量清理过期作业"),
+  jobId: jobIdSchema.optional().describe("若指定则清理特定作业的工作空间；若未指定则批量清理过期作业"),
   maxAgeDays: z.number().int().positive().default(7).describe("若批量清理，超过指定天数无活动的作业将被物理删除，默认 7 天"),
   connectionId: z.string().optional().describe("目标连接标识符，缺省时使用当前默认连接"),
 });

@@ -9,7 +9,7 @@
 
 import crypto from "node:crypto";
 import type { AuditConfig } from "../config/env.js";
-import { sanitizeParams } from "./sanitizer.js";
+import { sanitizeErrorMessage, sanitizeParams } from "./sanitizer.js";
 import { FileAuditSink, StderrAuditSink } from "./sink.js";
 import type { AuditEvent, AuditSink, AuditTargetMeta } from "./types.js";
 
@@ -77,12 +77,20 @@ export class AuditService {
       ? (sanitizeParams(eventPartial.params) as Record<string, unknown>)
       : undefined;
 
+    const sanitizedResult = eventPartial.result
+      ? {
+          ...eventPartial.result,
+          error: sanitizeErrorMessage(eventPartial.result.error),
+        }
+      : undefined;
+
     // 2. 组装具备唯一追溯证据链的完整事件对象
     const fullEvent: AuditEvent = {
       ...eventPartial,
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
       params: sanitizedParams,
+      ...(sanitizedResult ? { result: sanitizedResult } : {}),
     };
 
     // 3. 执行写入并应用双模容错守卫 (Fail-Safe vs. Fail-Closed)

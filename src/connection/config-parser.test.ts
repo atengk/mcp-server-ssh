@@ -5,6 +5,9 @@
  * @since 2026-10-03
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { SSHConfigParser } from "./config-parser.js";
 
@@ -58,5 +61,55 @@ describe("SSHConfigParser 配置文件解析器", () => {
     const parser = new SSHConfigParser(sampleConfig);
     const resolved = parser.resolveHost("non-existent-server");
     expect(resolved).toBeNull();
+  });
+
+  it("应当支持同行多别名声明 (Host web-1 web-2) 与忽略通配别名", () => {
+    const parser = new SSHConfigParser(`
+Host web-1 web-2 web-*
+  User ops
+  Port 2200
+
+Host web-1
+  HostName 10.0.1.1
+
+Host web-2
+  HostName 10.0.1.2
+`);
+    const hosts = parser.listHosts();
+    expect(hosts.map((h) => h.alias)).toEqual(["web-1", "web-2"]);
+    expect(parser.resolveHost("web-1")?.host).toBe("10.0.1.1");
+    expect(parser.resolveHost("web-1")?.port).toBe(2200);
+    expect(parser.resolveHost("web-2")?.host).toBe("10.0.1.2");
+  });
+
+  it("应当支持 Include 递归展开、防环保护与基于 mtime 的自动热加载", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-ssh-cfg-"));
+    const confDir = path.join(tmpDir, "config.d");
+    fs.mkdirSync(confDir, { recursive: true });
+
+    const mainConfig = path.join(tmpDir, "config");
+    const subA = path.join(confDir, "a.conf");
+
+    // 故意制造循环 Include 检验防环机制
+    fs.writeFileSync(mainConfig, "Include config.d/*.conf\nHost main-node\n  HostName 10.1.0.1\n", "utf-8");
+    fs.writeFileSync(subA, `Include ${mainConfig}\nHost edge-a\n  HostName 10.1.0.2\n  User ubuntu\n`, "utf-8");
+
+    const parser = new SSHConfigParser({ filePath: mainConfig });
+    expect(parser.listHosts().map((h) => h.alias)).toEqual(["edge-a", "main-node"]);
+    expect(parser.resolveHost("edge-a")?.host).toBe("10.1.0.2");
+
+    // 修改配置文件并推进 mtime 触发热加载
+    fs.writeFileSync(
+      subA,
+      "Host edge-a\n  HostName 10.1.0.99\nHost edge-b\n  HostName 10.1.0.100\n",
+      "utf-8"
+    );
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(subA, future, future);
+
+    expect(parser.resolveHost("edge-a")?.host).toBe("10.1.0.99");
+    expect(parser.resolveHost("edge-b")?.host).toBe("10.1.0.100");
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

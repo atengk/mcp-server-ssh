@@ -656,6 +656,14 @@ Host test-alias
     const data = JSON.parse((res.content[0] as any).text);
     expect(data.status).toBe("connected");
 
+    // 借合法别名同时覆盖恶意 host 参数 -> 必须按真实目标校验并拦截（严禁借别名豁免绕过）
+    const resOverride = await testClient.callTool({
+      name: "ssh_connect",
+      arguments: { sshConfigAlias: "test-alias", host: "169.254.169.254" },
+    });
+    expect(resOverride.isError).toBe(true);
+    expect((resOverride.content[0] as any).text).toContain("动态建连已被管理员禁用");
+
     // 若使用未在 config 中定义的假别名且无 host -> 依然被拦截
     const resFake = await testClient.callTool({
       name: "ssh_connect",
@@ -698,6 +706,106 @@ Host test-alias
     };
 
     const stop = await startServer(pool, configWithTunnel as any);
+    expect(typeof stop).toBe("function");
+    await stop();
+  });
+
+  it("所有工具均应暴露规范的 MCP Tool Annotations 安全语义注解", async () => {
+    const result = await client.listTools();
+    const byName = new Map(result.tools.map((t) => [t.name, t]));
+
+    expect(byName.get("ssh_ping")?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get("ssh_system_info")?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get("sftp_read_file")?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get("sftp_list_dir")?.annotations?.readOnlyHint).toBe(true);
+
+    expect(byName.get("sftp_remove")?.annotations?.destructiveHint).toBe(true);
+    expect(byName.get("sftp_write_file")?.annotations?.destructiveHint).toBe(true);
+    expect(byName.get("ssh_exec")?.annotations?.destructiveHint).toBe(true);
+    expect(byName.get("ssh_job_start")?.annotations?.destructiveHint).toBe(true);
+  });
+
+  it("securityMode=readonly 模式应阻断写/交互/作业/隧道工具并放行只读工具与白名单只读命令 (ADR-0020)", async () => {
+    const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+    const roServer = createMCPServer({
+      connectionPool: pool,
+      configParser,
+      securityMode: "readonly",
+    });
+    const roClient = new Client({ name: "readonly-client", version: "1.0.0" }, { capabilities: {} });
+    await Promise.all([roServer.connect(sTransport), roClient.connect(cTransport)]);
+
+    try {
+      await roClient.callTool({ name: "ssh_connect", arguments: { host: "10.0.0.1", username: "root" } });
+
+      // 变更/交互/隧道工具直接拦截
+      const writeBlocked = await roClient.callTool({
+        name: "sftp_write_file",
+        arguments: { remotePath: "/tmp/a.txt", content: "hi" },
+      });
+      expect(writeBlocked.isError).toBe(true);
+      expect((writeBlocked.content[0] as any).text).toContain("readonly 只读安全模式");
+
+      const ptyBlocked = await roClient.callTool({ name: "ssh_session_start", arguments: {} });
+      expect(ptyBlocked.isError).toBe(true);
+
+      // ssh_exec 拦截写命令，放行只读命令
+      const execWriteBlocked = await roClient.callTool({
+        name: "ssh_exec",
+        arguments: { command: "touch /tmp/evil" },
+      });
+      expect(execWriteBlocked.isError).toBe(true);
+
+      const execReadOk = await roClient.callTool({
+        name: "ssh_exec",
+        arguments: { command: "uname -a" },
+      });
+      expect(execReadOk.isError).toBeFalsy();
+
+      // ssh_system_info、sftp_read_file 与只读后台作业查询 ssh_job_status/ssh_job_logs 均应正常放行
+      const sysOk = await roClient.callTool({ name: "ssh_system_info", arguments: {} });
+      expect(sysOk.isError).toBeFalsy();
+
+      const readOk = await roClient.callTool({
+        name: "sftp_read_file",
+        arguments: { remotePath: "/etc/profile" },
+      });
+      expect(readOk.isError).toBeFalsy();
+
+      const jobStatusOk = await roClient.callTool({
+        name: "ssh_job_status",
+        arguments: { jobId: "job_readonly_check" },
+      });
+      expect(jobStatusOk.isError).toBeFalsy();
+
+      const jobLogsOk = await roClient.callTool({
+        name: "ssh_job_logs",
+        arguments: { jobId: "job_readonly_check" },
+      });
+      expect(jobLogsOk.isError).toBeFalsy();
+    } finally {
+      await roClient.close();
+      await roServer.close();
+    }
+  });
+
+  it("应当支持通过 startServer 以 streamable-http 模式启动并优雅关闭 (ADR-0019)", async () => {
+    const streamableConfig = {
+      transport: "streamable-http" as const,
+      serverHost: "127.0.0.1",
+      serverPort: 0,
+      timeoutMs: 30000,
+      keepAliveIntervalMs: 10000,
+      allowDangerousCommands: false,
+      audit: {
+        enabled: false,
+        maxSizeMb: 10,
+        maxFiles: 5,
+        strict: false,
+      },
+    };
+
+    const stop = await startServer(pool, streamableConfig as any);
     expect(typeof stop).toBe("function");
     await stop();
   });

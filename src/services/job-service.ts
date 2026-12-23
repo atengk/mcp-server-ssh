@@ -1,22 +1,27 @@
 /**
  * 受管脱机后台作业服务实现
  *
+ * 内置前置 SafetyGuard 命令强校验、严格 jobId/signal/env 键名防注入白名单及 POSIX sh 兼容启动。
+ *
  * @author Ateng
  * @since 2026-10-14
  */
 
-import type { ExecService } from "./exec-service.js";
-import type {
-  SSHJobCleanParams,
-  SSHJobCleanResult,
-  SSHJobKillParams,
-  SSHJobKillResult,
-  SSHJobLogsParams,
-  SSHJobLogsResult,
-  SSHJobStartParams,
-  SSHJobStartResult,
-  SSHJobStatusParams,
-  SSHJobStatusResult,
+import { SafetyGuard } from "../security/guard.js";
+import { SHELL_ENV_KEY_REGEX, type ExecService } from "./exec-service.js";
+import {
+  ALLOWED_JOB_SIGNALS,
+  JOB_ID_REGEX,
+  type SSHJobCleanParams,
+  type SSHJobCleanResult,
+  type SSHJobKillParams,
+  type SSHJobKillResult,
+  type SSHJobLogsParams,
+  type SSHJobLogsResult,
+  type SSHJobStartParams,
+  type SSHJobStartResult,
+  type SSHJobStatusParams,
+  type SSHJobStatusResult,
 } from "../types/job.js";
 
 /**
@@ -24,6 +29,30 @@ import type {
  */
 export interface JobServiceOptions {
   execService: ExecService;
+  /** 可选独立注入的 SafetyGuard（缺省时优先委托 execService.validateCommandSafety） */
+  safetyGuard?: SafetyGuard;
+}
+
+/**
+ * 校验 jobId 合法性，杜绝路径穿越 (..) 与 Shell 命令注入
+ */
+function assertValidJobId(jobId: string): void {
+  if (!JOB_ID_REGEX.test(jobId)) {
+    throw new Error(
+      `[mcp-server-ssh] 安全拦截: 非法的作业标识符 "${jobId}"（必须匹配 ${JOB_ID_REGEX.source}）`
+    );
+  }
+}
+
+/**
+ * 校验下发信号是否在标准 POSIX 白名单集合中，杜绝 kill 参数命令注入
+ */
+function assertValidSignal(signal: string): void {
+  if (!(ALLOWED_JOB_SIGNALS as readonly string[]).includes(signal)) {
+    throw new Error(
+      `[mcp-server-ssh] 安全拦截: 非法的进程信号 "${signal}"（仅允许 ${ALLOWED_JOB_SIGNALS.join(", ")}）`
+    );
+  }
 }
 
 /**
@@ -31,9 +60,11 @@ export interface JobServiceOptions {
  */
 export class JobService {
   private readonly execService: ExecService;
+  private readonly safetyGuard: SafetyGuard;
 
   constructor(options: JobServiceOptions) {
     this.execService = options.execService;
+    this.safetyGuard = options.safetyGuard ?? new SafetyGuard();
   }
 
   /**
@@ -43,17 +74,34 @@ export class JobService {
    * @return 作业标识与启动结果
    */
   public async startJob(params: SSHJobStartParams): Promise<SSHJobStartResult> {
+    // 1. P0 安全加固：强制前置校验作业内部真实命令，彻底封堵经由 Base64 脚本绕过 SafetyGuard 的漏洞
+    if (typeof this.execService.validateCommandSafety === "function") {
+      this.execService.validateCommandSafety(params.command, false, params.connectionId);
+    } else {
+      this.safetyGuard.assertSafe(params.command);
+    }
+
+    // 2. 严格校验 env 环境变量键名，防范导出语句 Shell 注入
+    const envExportLines: string[] = [];
+    if (params.env) {
+      for (const [k, v] of Object.entries(params.env)) {
+        if (!SHELL_ENV_KEY_REGEX.test(k)) {
+          throw new Error(
+            `[mcp-server-ssh] 安全拦截: 非法的作业环境变量键名 "${k}"`
+          );
+        }
+        envExportLines.push(`export ${k}='${String(v).replace(/'/g, "'\\''")}'`);
+      }
+    }
+
     const jobId = `job_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
     const jobDir = `~/.mcp_jobs/${jobId}`;
 
     const cdCmd = params.cwd ? `cd '${params.cwd.replace(/'/g, "'\\''")}'` : 'cd "$HOME"';
-    const envExports = params.env
-      ? Object.entries(params.env)
-          .map(([k, v]) => `export ${k}='${v.replace(/'/g, "'\\''")}'`)
-          .join("\n")
-      : "";
+    const envExports = envExportLines.join("\n");
 
-    const scriptContent = `#!/usr/bin/env bash
+    // 兼容标准 Bash 与 Alpine/BusyBox 无 Bash 精简容器 (ADR-0020)
+    const scriptContent = `#!/usr/bin/env sh
 ${cdCmd}
 ${envExports}
 ${params.command}
@@ -69,7 +117,7 @@ exit $EXIT_CODE
 echo '${b64Script}' | base64 -d > ~/.mcp_jobs/${jobId}/run.sh && \
 chmod +x ~/.mcp_jobs/${jobId}/run.sh && \
 echo '${b64Cmd}' | base64 -d > ~/.mcp_jobs/${jobId}/command.txt && \
-nohup bash ~/.mcp_jobs/${jobId}/run.sh > ~/.mcp_jobs/${jobId}/stdout.log 2>&1 & echo $! > ~/.mcp_jobs/${jobId}/pid && cat ~/.mcp_jobs/${jobId}/pid`;
+if command -v bash >/dev/null 2>&1; then nohup bash ~/.mcp_jobs/${jobId}/run.sh > ~/.mcp_jobs/${jobId}/stdout.log 2>&1 & else nohup sh ~/.mcp_jobs/${jobId}/run.sh > ~/.mcp_jobs/${jobId}/stdout.log 2>&1 & fi; echo $! > ~/.mcp_jobs/${jobId}/pid && cat ~/.mcp_jobs/${jobId}/pid`;
 
     const result = await this.execService.execute({
       command: launchCmd,
@@ -93,6 +141,8 @@ nohup bash ~/.mcp_jobs/${jobId}/run.sh > ~/.mcp_jobs/${jobId}/stdout.log 2>&1 & 
    * @return 作业状态与退出码
    */
   public async getJobStatus(params: SSHJobStatusParams): Promise<SSHJobStatusResult> {
+    assertValidJobId(params.jobId);
+
     const probeCmd = `DIR="$HOME/.mcp_jobs/${params.jobId}"
 if [ ! -d "$DIR" ]; then
   echo "NOT_FOUND"
@@ -111,11 +161,14 @@ else
 fi
 echo "COMMAND:$CMD"`;
 
-    const result = await this.execService.execute({
-      command: probeCmd,
-      connectionId: params.connectionId,
-      rawExec: true,
-    });
+    const result = await this.execService.execute(
+      {
+        command: probeCmd,
+        connectionId: params.connectionId,
+        rawExec: true,
+      },
+      { bypassReadonlyCommandCheck: true }
+    );
 
     const lines = result.stdout.trim().split("\n");
     let statusText = "unknown";
@@ -164,8 +217,10 @@ echo "COMMAND:$CMD"`;
    * @return 分页日志行与总数
    */
   public async getJobLogs(params: SSHJobLogsParams): Promise<SSHJobLogsResult> {
-    const startLine = params.offsetLines + 1;
-    const endLine = params.offsetLines + params.maxLines;
+    assertValidJobId(params.jobId);
+
+    const startLine = Math.max(1, Math.floor(params.offsetLines) + 1);
+    const endLine = Math.max(startLine, Math.floor(params.offsetLines) + Math.floor(params.maxLines));
 
     const readCmd = `LOG_FILE="$HOME/.mcp_jobs/${params.jobId}/stdout.log"
 if [ ! -f "$LOG_FILE" ]; then
@@ -178,11 +233,14 @@ echo "TOTAL:$TOTAL"
 echo "---LOGS---"
 sed -n '${startLine},${endLine}p' "$LOG_FILE"`;
 
-    const result = await this.execService.execute({
-      command: readCmd,
-      connectionId: params.connectionId,
-      rawExec: true,
-    });
+    const result = await this.execService.execute(
+      {
+        command: readCmd,
+        connectionId: params.connectionId,
+        rawExec: true,
+      },
+      { bypassReadonlyCommandCheck: true }
+    );
 
     const fullOutput = result.stdout;
     const separator = "---LOGS---\n";
@@ -223,10 +281,13 @@ sed -n '${startLine},${endLine}p' "$LOG_FILE"`;
    * @return 终止结果
    */
   public async killJob(params: SSHJobKillParams): Promise<SSHJobKillResult> {
+    assertValidJobId(params.jobId);
     const sig = params.signal || "SIGTERM";
+    assertValidSignal(sig);
+
     const killCmd = `DIR="$HOME/.mcp_jobs/${params.jobId}"
 PID=$(cat "$DIR/pid" 2>/dev/null || true)
-if [ -n "$PID" ] && kill -${sig} "$PID" 2>/dev/null; then
+if [ -n "$PID" ] && kill -s ${sig} "$PID" 2>/dev/null; then
   echo "1" > "$DIR/.killed"
   echo "KILLED:$PID"
 else
@@ -260,6 +321,7 @@ fi`;
   public async cleanJobs(params: SSHJobCleanParams): Promise<SSHJobCleanResult> {
     let cleanCmd = "";
     if (params.jobId) {
+      assertValidJobId(params.jobId);
       const status = await this.getJobStatus({
         jobId: params.jobId,
         connectionId: params.connectionId,
@@ -271,7 +333,7 @@ fi`;
       }
       cleanCmd = `rm -rf "$HOME/.mcp_jobs/${params.jobId}" && echo "CLEANED:1"`;
     } else {
-      const days = params.maxAgeDays || 7;
+      const days = Math.max(1, Math.floor(params.maxAgeDays || 7));
       cleanCmd = `COUNT=$(find "$HOME/.mcp_jobs" -mindepth 1 -maxdepth 1 -type d -mtime +${days} 2>/dev/null | wc -l | tr -d ' ')
 find "$HOME/.mcp_jobs" -mindepth 1 -maxdepth 1 -type d -mtime +${days} -exec rm -rf {} + 2>/dev/null
 echo "CLEANED:$COUNT"`;

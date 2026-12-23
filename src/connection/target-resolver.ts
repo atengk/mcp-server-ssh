@@ -9,7 +9,7 @@
 
 import type { SSHListTargetsResult } from "../types/connection.js";
 import type { SSHConfigParser } from "./config-parser.js";
-import type { ConnectionPool } from "./pool.js";
+import type { ConnectionPoolLike } from "./pool.js";
 
 /**
  * 常用目标选择器宏定义
@@ -22,7 +22,7 @@ export const TARGET_MACRO_ALL_CONFIGURED = "@all_configured";
  */
 export interface TargetResolverOptions {
   /** 连接池实例（用于读取活跃连接 ID） */
-  connectionPool: ConnectionPool;
+  connectionPool: ConnectionPoolLike;
   /** SSH 配置文件解析器实例（用于读取预设主机别名） */
   configParser: SSHConfigParser;
 }
@@ -31,7 +31,7 @@ export interface TargetResolverOptions {
  * 多主机目标选择器解析器
  */
 export class TargetResolver {
-  private readonly connectionPool: ConnectionPool;
+  private readonly connectionPool: ConnectionPoolLike;
   private readonly configParser: SSHConfigParser;
 
   /**

@@ -285,4 +285,40 @@ Host dead-node
     expect(dryPayload.results["web-1"].stdout).toContain("[dryRun]");
     expect(pool.listConnections()).toHaveLength(0);
   });
+
+  it("按需建连必须严格经过 Target Allowlist 与 disableDynamicConnect 校验，严禁绕过 ADR-0017", async () => {
+    const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+    const restrictedServer = createMCPServer({
+      connectionPool: pool,
+      configParser,
+      allowedTargets: ["10.0.1.0/24"],
+      disableDynamicConnect: true,
+    });
+    await restrictedServer.connect(sTransport);
+    const restrictedClient = new Client({ name: "restricted", version: "1.0.0" }, { capabilities: {} });
+    await restrictedClient.connect(cTransport);
+
+    try {
+      const res = await restrictedClient.callTool({
+        name: "ssh_batch_exec",
+        arguments: {
+          targets: ["web-1", "169.254.169.254:22", "dead-node"],
+          command: "hostname",
+        },
+      });
+      const payload = JSON.parse((res.content[0] as any).text);
+      // web-1 是 config 别名且在 10.0.1.0/24 内，允许通过
+      expect(payload.results["web-1"].status).toBe("success");
+      // 169.254.169.254:22 既非别名又不在白名单，被动态建连禁用守卫拦截
+      expect(payload.results["169.254.169.254:22"].status).toBe("failed");
+      expect(payload.results["169.254.169.254:22"].error).toContain("动态建连已被管理员禁用");
+      // dead-node (10.0.9.99) 虽是别名但不在 10.0.1.0/24 白名单，被白名单拦截
+      expect(payload.results["dead-node"].status).toBe("failed");
+      expect(payload.results["dead-node"].error).toContain("目标白名单");
+    } finally {
+      await restrictedClient.close();
+      await cTransport.close();
+      await sTransport.close();
+    }
+  });
 });

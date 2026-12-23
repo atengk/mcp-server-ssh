@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { ConnectionPool } from "../connection/pool.js";
 import { getPreConnectParams, parseEnv } from "../config/env.js";
+import { loadSafetyRulesFromFile } from "../security/guard.js";
 import { isLoopbackHost } from "../security/target-guard.js";
 
 /**
@@ -237,41 +238,114 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       }`,
     });
 
-    // 3.4 SSE 网络模式与身份鉴权熔断体检 (ADR-0017)
-    if (parsedConfig.transport === "sse") {
+    // 3.4 网络传输模式 (SSE / Streamable HTTP) 与身份鉴权熔断体检 (ADR-0017 / ADR-0019)
+    if (parsedConfig.transport === "sse" || parsedConfig.transport === "streamable-http") {
+      const modeLabel = parsedConfig.transport === "streamable-http" ? "Streamable HTTP" : "SSE";
       const isLoopback = isLoopbackHost(parsedConfig.serverHost);
       if (isLoopback) {
         if (parsedConfig.authToken) {
           checks.push({
             category: "环境变量配置",
-            name: "SSE 传输模式与安全鉴权 (ADR-0017)",
+            name: `${modeLabel} 传输模式与安全鉴权 (ADR-0017/0019)`,
             status: "PASS",
-            message: `SSE 绑定本地回环 (${parsedConfig.serverHost}:${parsedConfig.serverPort})，已配置安全鉴权令牌`,
+            message: `${modeLabel} 绑定本地回环 (${parsedConfig.serverHost}:${parsedConfig.serverPort})，已配置安全鉴权令牌`,
           });
         } else {
           checks.push({
             category: "环境变量配置",
-            name: "SSE 传输模式与安全鉴权 (ADR-0017)",
+            name: `${modeLabel} 传输模式与安全鉴权 (ADR-0017/0019)`,
             status: "WARN",
-            message: `SSE 绑定本地回环 (${parsedConfig.serverHost}:${parsedConfig.serverPort})，未配置 MCP_SSH_AUTH_TOKEN（仅建议用于本地测试）`,
+            message: `${modeLabel} 绑定本地回环 (${parsedConfig.serverHost}:${parsedConfig.serverPort})，未配置 MCP_SSH_AUTH_TOKEN（仅建议用于本地测试）`,
           });
         }
       } else {
         if (parsedConfig.authToken) {
           checks.push({
             category: "环境变量配置",
-            name: "SSE 传输模式与安全鉴权 (ADR-0017)",
+            name: `${modeLabel} 传输模式与安全鉴权 (ADR-0017/0019)`,
             status: "PASS",
-            message: `SSE 外部网络绑定 (${parsedConfig.serverHost}:${parsedConfig.serverPort}) 已配置强身份鉴权令牌 (安全防线已确立)`,
+            message: `${modeLabel} 外部网络绑定 (${parsedConfig.serverHost}:${parsedConfig.serverPort}) 已配置强身份鉴权令牌 (安全防线已确立)`,
           });
         } else {
           checks.push({
             category: "环境变量配置",
-            name: "SSE 传输模式与安全鉴权 (ADR-0017)",
+            name: `${modeLabel} 传输模式与安全鉴权 (ADR-0017/0019)`,
             status: "FAIL",
             message: `安全熔断阻断：外部网络绑定 (${parsedConfig.serverHost}:${parsedConfig.serverPort}) 未配置 MCP_SSH_AUTH_TOKEN，启动将直接触发 Fail-Closed 熔断终止！`,
           });
         }
+      }
+
+      // 网络模式下 Local Path Sandbox 体检
+      if (parsedConfig.localRoots && parsedConfig.localRoots.length > 0) {
+        checks.push({
+          category: "环境变量配置",
+          name: "本地路径沙箱 (ADR-0019)",
+          status: "PASS",
+          message: `网络模式已配置本地路径沙箱白名单 (${parsedConfig.localRoots.join(", ")})`,
+        });
+      } else {
+        checks.push({
+          category: "环境变量配置",
+          name: "本地路径沙箱 (ADR-0019)",
+          status: "PASS",
+          message: "网络模式未配置 MCP_SSH_LOCAL_ROOTS，已自动启用 Fail-Closed 策略禁用宿主机文件传输工具",
+        });
+      }
+    }
+
+    // 3.4b 主机指纹校验策略体检 (ADR-0018)
+    const knownHostsFile =
+      parsedConfig.knownHostsPath ?? path.join(homeDir, ".ssh", "known_hosts");
+    if (parsedConfig.hostKeyPolicy === "off") {
+      checks.push({
+        category: "环境变量配置",
+        name: "SSH 主机指纹校验策略 (ADR-0018)",
+        status: "WARN",
+        message: "当前策略为 off，已关闭主机公钥指纹校验（存在 MITM 中间人风险，生产环境建议使用 warn 或 strict）",
+      });
+    } else if (parsedConfig.hostKeyPolicy === "strict" && !fs.existsSync(knownHostsFile)) {
+      checks.push({
+        category: "环境变量配置",
+        name: "SSH 主机指纹校验策略 (ADR-0018)",
+        status: "FAIL",
+        message: `当前策略为 strict，但 known_hosts 文件不存在 (${knownHostsFile})，所有 SSH 建连将被阻断`,
+      });
+    } else {
+      checks.push({
+        category: "环境变量配置",
+        name: "SSH 主机指纹校验策略 (ADR-0018)",
+        status: "PASS",
+        message: `主机指纹策略: ${parsedConfig.hostKeyPolicy} (known_hosts: ${knownHostsFile})`,
+      });
+    }
+
+    // 3.4c 安全运行模式与外部安全规则体检 (ADR-0020)
+    checks.push({
+      category: "环境变量配置",
+      name: "安全运行模式 (ADR-0020)",
+      status: "PASS",
+      message: `当前安全运行模式: ${parsedConfig.securityMode}${
+        parsedConfig.securityMode === "readonly" ? "（仅允许只读诊断工具与只读白名单命令）" : ""
+      }`,
+    });
+
+    if (parsedConfig.safetyRulesPath) {
+      try {
+        const loadedRules = loadSafetyRulesFromFile(parsedConfig.safetyRulesPath);
+        checks.push({
+          category: "环境变量配置",
+          name: "外部自定义安全规则 (ADR-0020)",
+          status: "PASS",
+          message: `已成功校验外部规则文件 (${parsedConfig.safetyRulesPath}，附加拦截 ${loadedRules.extraRules?.length ?? 0} 条，白名单 ${loadedRules.whitelistPatterns?.length ?? 0} 条)`,
+        });
+      } catch (ruleErr) {
+        checks.push({
+          category: "环境变量配置",
+          name: "外部自定义安全规则 (ADR-0020)",
+          status: "FAIL",
+          message: ruleErr instanceof Error ? ruleErr.message : String(ruleErr),
+        });
       }
     }
 

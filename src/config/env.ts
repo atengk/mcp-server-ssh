@@ -8,12 +8,14 @@
  */
 
 import type { ProxyJumpOptions, SSHConnectParams } from "../types/connection.js";
+import type { SecurityMode } from "../security/guard.js";
+import type { HostKeyPolicy } from "../security/host-key-verifier.js";
 import { assertFailClosedBinding } from "../security/target-guard.js";
 
 /**
- * 通信传输协议枚举
+ * 通信传输协议枚举 (ADR-0005 / ADR-0019)
  */
-export type TransportMode = "stdio" | "sse";
+export type TransportMode = "stdio" | "sse" | "streamable-http";
 
 /**
  * 目标主机预建连配置契约
@@ -125,6 +127,46 @@ export interface AppConfig {
    * 允许跨域请求的来源 Origin 白名单列表 (ADR-0017)
    */
   allowedOrigins?: string[];
+  /**
+   * SSH 主机公钥指纹校验策略 (ADR-0018，默认 "warn")
+   */
+  hostKeyPolicy: HostKeyPolicy;
+  /**
+   * 自定义 known_hosts 文件路径 (ADR-0018，缺省默认 ~/.ssh/known_hosts)
+   */
+  knownHostsPath?: string;
+  /**
+   * 全局安全运行模式 (ADR-0020，默认 "standard"，可选 "readonly")
+   */
+  securityMode: SecurityMode;
+  /**
+   * 外部自定义安全规则 JSON 文件路径 (ADR-0003 / ADR-0020)
+   */
+  safetyRulesPath?: string;
+  /**
+   * 宿主机本地路径沙箱允许根目录白名单 (ADR-0019)
+   */
+  localRoots?: string[];
+  /**
+   * 是否允许端口转发隧道绑定/暴露非回环地址 (ADR-0019，默认 false)
+   */
+  allowNonLoopbackTunnel: boolean;
+  /**
+   * 连接池最大活跃连接数上限 (默认 50)
+   */
+  maxConnections: number;
+  /**
+   * 非默认连接空闲自动回收超时（毫秒，默认 0 表示关闭）
+   */
+  connectionIdleTimeoutMs: number;
+  /**
+   * HTTP/SSE/Streamable HTTP 最大并发活跃客户端会话数 (ADR-0019，默认 50)
+   */
+  httpMaxSessions: number;
+  /**
+   * HTTP/SSE/Streamable HTTP 单次 JSON-RPC 请求体最大字节数 (ADR-0019，默认 4MB)
+   */
+  httpMaxBodyBytes: number;
 }
 
 
@@ -321,15 +363,15 @@ function resolvePrivateKey(env: NodeJS.ProcessEnv, isProxy = false): string | un
  * @return 结构完整且经过强校验的 AppConfig 对象
  */
 export function parseEnv(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  // 1. 通信协议与服务监听
+  // 1. 通信协议与服务监听 (ADR-0005 / ADR-0019)
   const transportRaw = getEnvValue(env, "MCP_SSH_TRANSPORT")?.toLowerCase();
   let transport: TransportMode = "stdio";
   if (transportRaw !== undefined) {
-    if (transportRaw === "sse" || transportRaw === "stdio") {
+    if (transportRaw === "sse" || transportRaw === "stdio" || transportRaw === "streamable-http") {
       transport = transportRaw;
     } else {
       throw new Error(
-        `[mcp-server-ssh] 配置解析错误: MCP_SSH_TRANSPORT 必须为 "stdio" 或 "sse"，收到无效输入 "${transportRaw}"`
+        `[mcp-server-ssh] 配置解析错误: MCP_SSH_TRANSPORT 必须为 "stdio"、"sse" 或 "streamable-http"，收到无效输入 "${transportRaw}"`
       );
     }
   }
@@ -446,11 +488,11 @@ export function parseEnv(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const serverName = getEnvValue(env, "MCP_SSH_SERVER_NAME") || "mcp-server-ssh";
   const serverInstructions = getEnvValue(env, "MCP_SSH_SERVER_INSTRUCTIONS");
 
-  // 7. SSE 身份鉴权令牌 (ADR-0017)
+  // 7. HTTP/SSE 身份鉴权令牌 (ADR-0017 / ADR-0019)
   const authToken = getEnvValue(env, "MCP_SSH_AUTH_TOKEN");
 
-  // SSE 外部网络绑定强制熔断 (Fail-Closed) 校验
-  if (transport === "sse") {
+  // 网络传输模式外部网络绑定强制熔断 (Fail-Closed) 校验
+  if (transport === "sse" || transport === "streamable-http") {
     assertFailClosedBinding(serverHost, authToken);
   }
 
@@ -464,6 +506,73 @@ export function parseEnv(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   // 9. CORS 来源白名单 (ADR-0017)
   const allowedOrigins = parseCsvList(getEnvValue(env, "MCP_SSH_ALLOWED_ORIGINS"));
+
+  // 9b. SSH 主机指纹校验策略 (ADR-0018)
+  const hostKeyPolicyRaw = getEnvValue(env, "MCP_SSH_HOST_KEY_POLICY")?.toLowerCase();
+  let hostKeyPolicy: HostKeyPolicy = "warn";
+  if (hostKeyPolicyRaw !== undefined) {
+    if (
+      hostKeyPolicyRaw === "strict" ||
+      hostKeyPolicyRaw === "tofu" ||
+      hostKeyPolicyRaw === "warn" ||
+      hostKeyPolicyRaw === "off"
+    ) {
+      hostKeyPolicy = hostKeyPolicyRaw;
+    } else {
+      throw new Error(
+        `[mcp-server-ssh] 配置解析错误: MCP_SSH_HOST_KEY_POLICY 必须为 "strict"、"tofu"、"warn" 或 "off"，收到无效输入 "${hostKeyPolicyRaw}"`
+      );
+    }
+  }
+  const knownHostsPath = getEnvValue(env, "MCP_SSH_KNOWN_HOSTS_PATH");
+
+  // 9c. 全局安全运行模式与外部规则文件 (ADR-0020)
+  const securityModeRaw = getEnvValue(env, "MCP_SSH_SECURITY_MODE")?.toLowerCase();
+  let securityMode: SecurityMode = "standard";
+  if (securityModeRaw !== undefined) {
+    if (securityModeRaw === "readonly" || securityModeRaw === "standard") {
+      securityMode = securityModeRaw;
+    } else {
+      throw new Error(
+        `[mcp-server-ssh] 配置解析错误: MCP_SSH_SECURITY_MODE 必须为 "readonly" 或 "standard"，收到无效输入 "${securityModeRaw}"`
+      );
+    }
+  }
+  const safetyRulesPath = getEnvValue(env, "MCP_SSH_SAFETY_RULES_PATH");
+
+  // 9d. 本地路径沙箱与隧道非回环约束 (ADR-0019)
+  const localRoots = parseCsvList(getEnvValue(env, "MCP_SSH_LOCAL_ROOTS"), true);
+  const allowNonLoopbackTunnel = parseBoolean(
+    getEnvValue(env, "MCP_SSH_TUNNEL_ALLOW_NON_LOOPBACK"),
+    false,
+    "MCP_SSH_TUNNEL_ALLOW_NON_LOOPBACK"
+  );
+
+  // 9e. 连接池与网络传输资源上限治理
+  const maxConnections = parsePositiveInt(
+    getEnvValue(env, "MCP_SSH_MAX_CONNECTIONS"),
+    50,
+    "MCP_SSH_MAX_CONNECTIONS",
+    "最大连接数"
+  );
+  const connectionIdleTimeoutMs = parseNonNegativeInt(
+    getEnvValue(env, "MCP_SSH_CONNECTION_IDLE_TIMEOUT_MS"),
+    0,
+    "MCP_SSH_CONNECTION_IDLE_TIMEOUT_MS",
+    "连接空闲回收时间"
+  );
+  const httpMaxSessions = parsePositiveInt(
+    getEnvValue(env, "MCP_SSH_HTTP_MAX_SESSIONS"),
+    50,
+    "MCP_SSH_HTTP_MAX_SESSIONS",
+    "最大并发 HTTP 会话数"
+  );
+  const httpMaxBodyBytes = parsePositiveInt(
+    getEnvValue(env, "MCP_SSH_HTTP_MAX_BODY_BYTES"),
+    4 * 1024 * 1024,
+    "MCP_SSH_HTTP_MAX_BODY_BYTES",
+    "最大 HTTP 请求体字节数"
+  );
 
   // 10. 预建端口转发与 SOCKS5 代理隧道配置解析 (12-Factor App)
   const tunnelTypeRaw = getEnvValue(env, "MCP_SSH_TUNNEL_TYPE");
@@ -546,6 +655,16 @@ export function parseEnv(env: NodeJS.ProcessEnv = process.env): AppConfig {
     allowedTargets,
     disableDynamicConnect,
     allowedOrigins,
+    hostKeyPolicy,
+    knownHostsPath,
+    securityMode,
+    safetyRulesPath,
+    localRoots,
+    allowNonLoopbackTunnel,
+    maxConnections,
+    connectionIdleTimeoutMs,
+    httpMaxSessions,
+    httpMaxBodyBytes,
   };
 }
 

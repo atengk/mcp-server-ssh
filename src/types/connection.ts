@@ -40,6 +40,10 @@ export const SSHConnectParamsSchema = z.object({
   setAsDefault: z.boolean().default(true).describe("是否将该连接设为后续操作的默认活跃连接，默认 true"),
   readyTimeout: z.number().int().positive().optional().describe("建立连接就绪握手超时时间（毫秒），默认 30000"),
   keepaliveInterval: z.number().int().positive().optional().describe("心跳保活检测发送间隔（毫秒），默认 10000"),
+  bypassCooldown: z
+    .boolean()
+    .optional()
+    .describe("是否显式跳过该目标主机的熔断冷却期立即发起探活（仅显式 ssh_connect 可用，默认 false）"),
 });
 
 export type SSHConnectParams = Omit<

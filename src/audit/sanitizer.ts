@@ -1,11 +1,13 @@
 /**
  * 敏感凭据脱敏清洗引擎 (Credential Sanitizer)
  *
- * 实施零机密泄露不变量 (Zero-Secret Invariant) 与 ADR-0014
+ * 实施零机密泄露不变量 (Zero-Secret Invariant) 与 ADR-0014 / ADR-0020
  *
  * @author Ateng
  * @since 2026-10-14
  */
+
+import crypto from "node:crypto";
 
 /**
  * 默认识别的敏感键名模式列表 (大小写不敏感匹配)
@@ -19,8 +21,19 @@ const SENSITIVE_KEY_PATTERNS = [
   /secret/i,
   /auth/i,
   /apikey/i,
+  /api_key/i,
   /credential/i,
+  /access_key/i,
 ];
+
+/**
+ * 文件正文或补丁内容字段集合：审计落盘改记字节数与 SHA-256 摘要，杜绝机密配置文件落盘与日志膨胀
+ */
+const CONTENT_DIGEST_KEYS = new Set<string>([
+  "content",
+  "targetContent",
+  "replacementContent",
+]);
 
 /**
  * 判断指定属性键名是否包含机密字段
@@ -33,17 +46,30 @@ function isSensitiveKey(key: string): boolean {
 }
 
 /**
- * 对命令行文本中的常见内联凭据与内嵌私钥执行模式识别与遮蔽
- *
- * @param cmd 原始命令行字符串
- * @return 清洗后的安全命令行文本
+ * 将长文本/文件正文转换为不可逆安全摘要对象
  */
-export function sanitizeCommand(cmd: string): string {
-  if (!cmd || typeof cmd !== "string") {
-    return cmd;
+function toRedactedDigest(value: string): { redacted: true; bytes: number; sha256: string } {
+  const buf = Buffer.from(value, "utf-8");
+  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  return {
+    redacted: true,
+    bytes: buf.length,
+    sha256,
+  };
+}
+
+/**
+ * 对命令行文本、PTY 输入或异常错误消息中的常见内联凭据与内嵌私钥执行模式识别与遮蔽
+ *
+ * @param text 原始命令行、交互输入或错误文本
+ * @return 清洗后的安全文本
+ */
+export function sanitizeCommand(text: string): string {
+  if (!text || typeof text !== "string") {
+    return text;
   }
 
-  let sanitized = cmd;
+  let sanitized = text;
 
   // 1. 擦除内嵌 PEM / OpenSSH 私钥多行块
   sanitized = sanitized.replace(
@@ -51,31 +77,54 @@ export function sanitizeCommand(cmd: string): string {
     "[REDACTED_PRIVATE_KEY]"
   );
 
-  // 2. 擦除 mysql / mysqldump 等工具内联 -p <password> (严格约束工具上下文，避免误伤 mkdir -p / ssh -p)
+  // 2. 擦除 mysql / mysqldump 等工具内联 -p <password> 与紧贴式 -p<password>（前置空白边界避免误伤 --password）
   sanitized = sanitized.replace(
-    /\b(mysql(?:dump)?\s+[^;&|]*?-p\s+)([^\s"';&|]+)/gi,
+    /\b(mysql(?:dump)?\s+[^;&|]*?\s-p\s+)([^\s"';&|]+)/gi,
+    "$1[REDACTED]"
+  );
+  sanitized = sanitized.replace(
+    /\b(mysql(?:dump)?\s+[^;&|]*?\s-p)(?![\s"';&|]|$)(?:(?:"[^"]*")|(?:'[^']*')|(?:[^\s"';&|]+))/gi,
     "$1[REDACTED]"
   );
 
-  // 3. 擦除 --password=xxx 或 --password xxx 以及 token / secret 参数
+  // 3. 擦除 --password=xxx / --password xxx / --token / --secret / --passphrase 参数
   sanitized = sanitized.replace(
     /(--(?:password|passphrase|secret|token)[=\s]+)(?:(?:"[^"]*")|(?:'[^']*')|(?:[^\s;&|]+))/gi,
     "$1[REDACTED]"
   );
 
-  // 4. 擦除 redis-cli -a <password> (严格约束 redis-cli 上下文，避免误伤 ls -a / git commit -a)
+  // 4. 擦除 redis-cli -a <password> 与 --pass <password>
   sanitized = sanitized.replace(
     /\b(redis-cli\s+[^;&|]*?-a\s+)([^\s"';&|]+)/gi,
     "$1[REDACTED]"
   );
 
-
   // 5. 擦除 curl -u user:password
   sanitized = sanitized.replace(/(-u\s+[a-zA-Z0-9_.-]+:)([^\s"';&|]+)/g, "$1[REDACTED]");
 
-  // 6. 擦除 export SECRET_KEY=xxx 或 export API_TOKEN="xxx"
+  // 6. 擦除 HTTP Authorization / x-api-key 请求头内联凭据
   sanitized = sanitized.replace(
-    /(export\s+[A-Za-z0-9_]*(?:PASSWORD|SECRET|TOKEN|KEY|PASS)[A-Za-z0-9_]*=)(?:(?:"[^"]*")|(?:'[^']*')|(?:[^\s;&|]+))/gi,
+    /(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s"';&|]+)/gi,
+    "$1[REDACTED]"
+  );
+  sanitized = sanitized.replace(
+    /(x-api-key\s*:\s*)([^\s"';&|]+)/gi,
+    "$1[REDACTED]"
+  );
+
+  // 7. 擦除 URL 内嵌用户名密码 (https://user:pass@host) 与查询参数 token/password/api_key
+  sanitized = sanitized.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g,
+    "$1[REDACTED]$3"
+  );
+  sanitized = sanitized.replace(
+    /([?&](?:token|access_token|api_key|apikey|password|secret)=)([^&\s"']+)/gi,
+    "$1[REDACTED]"
+  );
+
+  // 8. 擦除 export 与行内前置敏感环境变量赋值 (如 export API_TOKEN=... / PGPASSWORD=xxx psql)
+  sanitized = sanitized.replace(
+    /((?:export\s+)?\b[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PWD|AUTH|CREDENTIAL|PASS)[A-Za-z0-9_]*=)(?:(?:"[^"]*")|(?:'[^']*')|(?:[^\s;&|]+))/gi,
     "$1[REDACTED]"
   );
 
@@ -83,7 +132,17 @@ export function sanitizeCommand(cmd: string): string {
 }
 
 /**
- * 递归遍历对象树并擦除机密凭据键值与内联命令凭据
+ * 脱敏清洗异常或工具返回错误消息（sanitizeCommand 的语义化别名）
+ */
+export function sanitizeErrorMessage(message: string | undefined): string | undefined {
+  if (!message) {
+    return message;
+  }
+  return sanitizeCommand(message);
+}
+
+/**
+ * 递归遍历对象树并擦除机密凭据键值、内联命令/输入凭据及敏感文件正文
  *
  * @param params 待脱敏的参数、对象或数组
  * @param visited 循环引用防爆检测集合
@@ -111,7 +170,9 @@ export function sanitizeParams(params: unknown, visited = new WeakSet<object>())
   for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
     if (isSensitiveKey(key)) {
       result[key] = "[REDACTED]";
-    } else if (key === "command" && typeof value === "string") {
+    } else if (CONTENT_DIGEST_KEYS.has(key) && typeof value === "string") {
+      result[key] = toRedactedDigest(value);
+    } else if ((key === "command" || key === "input") && typeof value === "string") {
       result[key] = sanitizeCommand(value);
     } else if (typeof value === "object" && value !== null) {
       result[key] = sanitizeParams(value, visited);

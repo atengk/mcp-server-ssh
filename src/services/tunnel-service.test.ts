@@ -7,7 +7,7 @@
 
 import net from "node:net";
 import { describe, expect, it, vi } from "vitest";
-import { TunnelService } from "./tunnel-service.js";
+import { formatIpv6Bytes, TunnelService } from "./tunnel-service.js";
 import type { ConnectionPool } from "../connection/pool.js";
 
 describe("TunnelService 端口转发服务", () => {
@@ -144,7 +144,10 @@ describe("TunnelService 端口转发服务", () => {
       onDisconnect: vi.fn(() => () => {}),
     } as unknown as ConnectionPool;
 
-    const tunnelService = new TunnelService({ connectionPool: mockPool });
+    const tunnelService = new TunnelService({
+      connectionPool: mockPool,
+      allowNonLoopbackTunnel: true,
+    });
     const info = await tunnelService.openTunnel({
       type: "remote",
       remoteHost: "0.0.0.0",
@@ -204,6 +207,110 @@ describe("TunnelService 端口转发服务", () => {
     // SOCKS5 协议无认证响应: [0x05, 0x00]
     expect(handshakeResponse[0]).toBe(0x05);
     expect(handshakeResponse[1]).toBe(0x00);
+
+    await tunnelService.closeTunnel({ tunnelId: info.tunnelId });
+  });
+
+  it("默认应当阻断非回环 localHost / remoteHost 隧道暴露与 -R SSRF，并校验 Target Allowlist", async () => {
+    const mockPool = {
+      getConnection: vi.fn().mockReturnValue({
+        id: "conn_sec",
+        client: { forwardOut: vi.fn(), forwardIn: vi.fn() },
+      }),
+      onDisconnect: vi.fn(() => () => {}),
+    } as unknown as ConnectionPool;
+
+    const tunnelService = new TunnelService({
+      connectionPool: mockPool,
+      allowedTargets: ["10.0.1.0/24"],
+      allowNonLoopbackTunnel: false,
+    });
+
+    // -L 绑定 0.0.0.0 阻断
+    await expect(
+      tunnelService.openTunnel({
+        type: "local",
+        localHost: "0.0.0.0",
+        remoteHost: "10.0.1.5",
+        remotePort: 3306,
+      })
+    ).rejects.toThrow(/回环地址/);
+
+    // -R 反向 SSRF 指向云元数据 IP 阻断
+    await expect(
+      tunnelService.openTunnel({
+        type: "remote",
+        localHost: "169.254.169.254",
+        localPort: 80,
+        remoteHost: "127.0.0.1",
+        remotePort: 9000,
+      })
+    ).rejects.toThrow(/回环地址/);
+
+    // -L 远端目标超出 Target Allowlist 阻断
+    await expect(
+      tunnelService.openTunnel({
+        type: "local",
+        localHost: "127.0.0.1",
+        remoteHost: "192.168.99.99",
+        remotePort: 6379,
+      })
+    ).rejects.toThrow(/目标白名单/);
+  });
+
+  it("SOCKS5 应当正确处理 TCP 分包握手、格式化 IPv6 并按 Target Allowlist 拦截非法动态目标 (0x02)", async () => {
+    expect(formatIpv6Bytes(Buffer.from("20010db8000000000000000000000001", "hex"))).toBe(
+      "2001:db8:0:0:0:0:0:1"
+    );
+
+    const mockClient = {
+      forwardOut: vi.fn(),
+    };
+    const mockPool = {
+      getConnection: vi.fn().mockReturnValue({
+        id: "conn_socks_sec",
+        client: mockClient,
+      }),
+      onDisconnect: vi.fn(() => () => {}),
+    } as unknown as ConnectionPool;
+
+    const tunnelService = new TunnelService({
+      connectionPool: mockPool,
+      allowedTargets: ["10.0.1.0/24"],
+    });
+    const info = await tunnelService.openTunnel({ type: "socks5", localPort: 0 });
+
+    const client = net.connect(info.localPort, "127.0.0.1");
+    const replies: Buffer[] = [];
+
+    await new Promise<void>((resolve) => {
+      let step = 0;
+      client.on("connect", () => {
+        // 故意拆分 TCP 分片发送握手包
+        client.write(Buffer.from([0x05]));
+        setTimeout(() => client.write(Buffer.from([0x01, 0x00])), 15);
+      });
+      client.on("data", (chunk) => {
+        replies.push(chunk);
+        if (step === 0) {
+          step = 1;
+          // 请求连接白名单外 IPv4: 192.168.1.50:80（分两片发送）
+          const req = Buffer.from([0x05, 0x01, 0x00, 0x01, 192, 168, 1, 50, 0x00, 0x50]);
+          client.write(req.subarray(0, 5));
+          setTimeout(() => client.write(req.subarray(5)), 15);
+        } else {
+          client.destroy();
+          resolve();
+        }
+      });
+    });
+
+    expect(replies[0][0]).toBe(0x05);
+    expect(replies[0][1]).toBe(0x00);
+    // 被规则拒绝时返回 RFC 1928 0x02 (Connection not allowed by ruleset)
+    expect(replies[1][0]).toBe(0x05);
+    expect(replies[1][1]).toBe(0x02);
+    expect(mockClient.forwardOut).not.toHaveBeenCalled();
 
     await tunnelService.closeTunnel({ tunnelId: info.tunnelId });
   });

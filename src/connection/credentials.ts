@@ -9,7 +9,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ConnectConfig } from "ssh2";
+import type { HostKeyVerifier } from "../security/host-key-verifier.js";
 import type { SSHConnectParams } from "../types/connection.js";
+
+/**
+ * 凭证解析附加安全上下文（不可由工具入参覆盖）
+ */
+export interface CredentialResolveContext {
+  /** 服务端强制绑定的主机指纹校验器 (ADR-0018) */
+  hostKeyVerifier?: HostKeyVerifier;
+  /** 捕获主机指纹校验拒绝原因的回调函数 */
+  onHostKeyReject?: (reason: string) => void;
+}
 
 /**
  * 默认尝试探测的本地私钥文件名列表（按安全优先级由高至低）
@@ -24,9 +35,13 @@ export class CredentialResolver {
    * 将输入的连接参数转换为底层 ssh2 客户端所需的 ConnectConfig
    *
    * @param params 业务层传入的 SSH 连接参数
+   * @param context 可选的服务端安全校验上下文（HostKeyVerifier）
    * @return 组装完成的 ssh2 ConnectConfig 连接选项
    */
-  public async resolve(params: SSHConnectParams): Promise<ConnectConfig> {
+  public async resolve(
+    params: SSHConnectParams,
+    context?: CredentialResolveContext
+  ): Promise<ConnectConfig> {
     const username =
       params.username ||
       process.env.USER ||
@@ -34,14 +49,29 @@ export class CredentialResolver {
       os.userInfo().username ||
       "root";
 
+    const targetHost = params.host || "localhost";
+    const targetPort = params.port || 22;
+
     const config: ConnectConfig = {
-      host: params.host || "localhost",
-      port: params.port || 22,
+      host: targetHost,
+      port: targetPort,
       username,
       keepaliveInterval: params.keepaliveInterval ?? 10000,
       keepaliveCountMax: 3,
       readyTimeout: params.readyTimeout ?? 30000,
     };
+
+    // 绑定服务端强制的 SSH 主机公钥指纹校验回调 (ADR-0018)
+    if (context?.hostKeyVerifier) {
+      const verifierFn = context.hostKeyVerifier.createSsh2Verifier(
+        targetHost,
+        targetPort,
+        context.onHostKeyReject
+      );
+      if (verifierFn) {
+        config.hostVerifier = verifierFn;
+      }
+    }
 
     // 1. 若显式提供了密码
     if (params.password) {

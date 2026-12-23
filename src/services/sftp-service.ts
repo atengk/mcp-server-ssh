@@ -1,6 +1,10 @@
 /**
  * SFTP POSIX 文件系统管理服务
  *
+ * 具备断连 SFTP 通道级联清理、lstat 防软链接误删与系统关键路径保护、
+ * Local Path Sandbox 本地路径沙箱、CWE-22 Tar Slip 防护、大文件流式行区间/尾部读取、
+ * 多块原子差异补丁与 dryRun 预览能力 (ADR-0008 / ADR-0019 / ADR-0020)。
+ *
  * @author Ateng
  * @since 2026-10-03
  */
@@ -10,8 +14,15 @@ import path from "node:path";
 import zlib from "node:zlib";
 import tar from "tar-stream";
 import type { SFTPWrapper } from "ssh2";
-import type { ConnectionPool } from "../connection/pool.js";
+import type { ConnectionPoolLike, ManagedConnection } from "../connection/pool.js";
+import { assertRemotePathDeletable } from "../security/guard.js";
 import {
+  assertLocalPathAllowed,
+  assertSafeTarExtractPath,
+  type LocalPathSandboxOptions,
+} from "../security/local-path-guard.js";
+import {
+  SFTPPatchFileParamsSchema,
   SFTPReadFileParamsSchema,
   type SFTPDownloadDirParams,
   type SFTPDownloadParams,
@@ -28,10 +39,6 @@ import {
   type SFTPWriteFileParams,
 } from "../types/sftp.js";
 
-
-/**
- * SFTP 选项配置
- */
 /**
  * 预编译的 Glob 匹配器
  */
@@ -51,8 +58,21 @@ export interface SFTPUploadDirOptions {
   onProgress?: (info: { progress: number; message?: string }) => void;
 }
 
+/**
+ * 远程目录流式下载的可选运行时控制项
+ */
+export interface SFTPDownloadDirOptions {
+  /** 流式下载进度回调 */
+  onProgress?: (info: { progress: number; message?: string }) => void;
+}
+
+/**
+ * SFTP 服务初始化选项
+ */
 export interface SFTPServiceOptions {
-  connectionPool: ConnectionPool;
+  connectionPool: ConnectionPoolLike;
+  /** 宿主机本地路径沙箱配置 (ADR-0019) */
+  localPathSandbox?: LocalPathSandboxOptions;
 }
 
 /**
@@ -82,52 +102,326 @@ function formatPermissions(mode?: number): string {
  * POSIX SFTP 远程文件系统服务
  */
 export class SFTPService {
-  private connectionPool: ConnectionPool;
+  private connectionPool: ConnectionPoolLike;
+  private localPathSandbox?: LocalPathSandboxOptions;
   private sftpSessions = new Map<string, Promise<SFTPWrapper>>();
+  private unsubscribeDisconnect?: () => void;
 
   public constructor(options: SFTPServiceOptions) {
     this.connectionPool = options.connectionPool;
+    this.localPathSandbox = options.localPathSandbox;
+
+    // 监听底层物理连接断开事件，立即清除已失效的 SFTP 通道缓存防止陈旧引用
+    if (typeof this.connectionPool.onDisconnect === "function") {
+      this.unsubscribeDisconnect = this.connectionPool.onDisconnect((connId) => {
+        this.sftpSessions.delete(connId);
+      });
+    }
   }
 
   /**
-   * 读取远程文本文件内容
+   * 释放 SFTP 通道缓存并注销连接断开监听器（供网络会话关闭时调用，防监听泄漏）
+   */
+  public close(): void {
+    if (this.unsubscribeDisconnect) {
+      this.unsubscribeDisconnect();
+      this.unsubscribeDisconnect = undefined;
+    }
+    this.sftpSessions.clear();
+  }
+
+  /**
+   * 兼容确保连接可用（支持 Transparent Reconnect）
+   */
+  private async resolveActiveConnection(connectionId?: string): Promise<ManagedConnection> {
+    const conn =
+      typeof this.connectionPool.ensureConnection === "function"
+        ? await this.connectionPool.ensureConnection(connectionId)
+        : this.connectionPool.getConnection(connectionId);
+
+    if (!conn) {
+      const lastErr =
+        typeof this.connectionPool.getLastConnectionError === "function"
+          ? this.connectionPool.getLastConnectionError()
+          : null;
+      const detail = lastErr ? `。最近一次尝试建连失败原因: ${lastErr}` : "";
+      throw new Error(
+        `未找到可用的 SSH 连接 (${connectionId || "默认连接"})${detail}，请先通过 ssh_connect 建立连接`
+      );
+    }
+    return conn;
+  }
+
+  /**
+   * 读取远程文本文件内容（支持全量读取、startLine/endLine 流式行区间读取及 tailLines 大文件尾部反向流式读取）
    *
-   * @param params 读取入参
-   * @return 文件文本内容及实际字节大小
-   * @throws 当文件大小超过最大字节限制或读取失败时抛出异常
+   * @param rawParams 读取入参
+   * @return 文件文本内容、字节数及可选行区间元数据
+   * @throws 当全量读取超过最大字节限制或读取失败时抛出异常
    */
   public async readFile(
     rawParams: SFTPReadFileInputParams
-  ): Promise<{ content: string; bytesRead: number }> {
+  ): Promise<{
+    content: string;
+    bytesRead: number;
+    totalFileBytes?: number;
+    startLine?: number;
+    endLine?: number;
+    truncated?: boolean;
+  }> {
     const params: SFTPReadFileParams = SFTPReadFileParamsSchema.parse(rawParams);
     const sftp = await this.getSFTP(params.connectionId);
     const normalizedPath = path.posix.normalize(params.remotePath);
-
-    // 1. 前置获取文件元数据并检查文件大小
-    const stats = await this.statInternal(sftp, normalizedPath);
+    const encoding = params.encoding ?? "utf-8";
     const maxBytes = params.maxBytes ?? 524288; // 默认 512KB
 
-    if (stats.size > maxBytes) {
+    // 1. 前置获取文件元数据
+    const stats = await this.statInternal(sftp, normalizedPath);
+    const fileSize = stats.size ?? 0;
+
+    // 2. 模式 A：尾部行读取 (tailLines)，支持突破 512KB 整文件限制反向流式读取
+    if (params.tailLines !== undefined) {
+      return this.readTailLines(sftp, normalizedPath, fileSize, params.tailLines, maxBytes, encoding);
+    }
+
+    // 3. 模式 B：行区间读取 (startLine / endLine)，支持超大文件按需早停流式读取
+    if (params.startLine !== undefined || params.endLine !== undefined) {
+      const startLine = params.startLine ?? 1;
+      const endLine = params.endLine;
+      if (endLine !== undefined && endLine < startLine) {
+        throw new Error(`参数非法: endLine (${endLine}) 不能小于 startLine (${startLine})`);
+      }
+      return this.readLineRange(sftp, normalizedPath, fileSize, startLine, endLine, maxBytes, encoding);
+    }
+
+    // 4. 模式 C：传统全量读取（保持严格 512KB 整文件防爆门槛）
+    if (fileSize > maxBytes) {
       throw new Error(
-        `超出最大读取限制：文件 "${normalizedPath}" 大小为 ${stats.size} 字节，超过设定的最大限制 ${maxBytes} 字节。建议使用 sftp_download 将大文件直接下载到本地。`
+        `超出最大读取限制：文件 "${normalizedPath}" 大小为 ${fileSize} 字节，超过设定的最大限制 ${maxBytes} 字节。建议使用 tailLines / startLine+endLine 分段读取，或使用 sftp_download 将大文件直接下载到本地。`
       );
     }
 
-    // 2. 读取文件 Buffer 并转换为指定编码字符
-    const buffer = await new Promise<Buffer>((resolve, reject) => {
-      sftp.readFile(normalizedPath, (err, data) => {
+    const buffer = await this.readFullBuffer(sftp, normalizedPath);
+    return {
+      content: buffer.toString(encoding),
+      bytesRead: fileSize,
+    };
+  }
+
+  /**
+   * 通过 SFTP 底层偏移流读取远程文件指定字节片段
+   */
+  private readRangeBuffer(
+    sftp: SFTPWrapper,
+    remotePath: string,
+    start: number,
+    end: number
+  ): Promise<Buffer> {
+    if (typeof (sftp as any).createReadStream !== "function") {
+      return this.readFullBuffer(sftp, remotePath).then((buf) =>
+        buf.subarray(start, end + 1)
+      );
+    }
+
+    return new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const stream = sftp.createReadStream(remotePath, { start, end });
+      stream.on("data", (chunk: Buffer | string) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      stream.on("error", (err: Error) => {
+        reject(new Error(`流式读取远程文件失败 (${remotePath}): ${err.message}`));
+      });
+      stream.on("end", () => {
+        resolve(Buffer.concat(chunks));
+      });
+    });
+  }
+
+  /**
+   * 完整读取远程文件 Buffer
+   */
+  private readFullBuffer(sftp: SFTPWrapper, remotePath: string): Promise<Buffer> {
+    return new Promise<Buffer>((resolve, reject) => {
+      sftp.readFile(remotePath, (err, data) => {
         if (err) {
-          return reject(new Error(`读取远程文件失败 (${normalizedPath}): ${err.message}`));
+          return reject(new Error(`读取远程文件失败 (${remotePath}): ${err.message}`));
         }
         resolve(data);
       });
     });
+  }
 
-    const encoding = params.encoding ?? "utf-8";
+  /**
+   * 从远程文件末尾按块反向流式读取最后 N 行（单次返回严格 ≤ maxBytes）
+   */
+  private async readTailLines(
+    sftp: SFTPWrapper,
+    remotePath: string,
+    fileSize: number,
+    tailLines: number,
+    maxBytes: number,
+    encoding: "utf-8" | "ascii"
+  ): Promise<{
+    content: string;
+    bytesRead: number;
+    totalFileBytes: number;
+    truncated: boolean;
+  }> {
+    if (fileSize === 0) {
+      return { content: "", bytesRead: 0, totalFileBytes: 0, truncated: false };
+    }
+
+    const windowSize = Math.min(fileSize, maxBytes);
+    const startOffset = fileSize - windowSize;
+    const rawBuf =
+      fileSize <= maxBytes && typeof (sftp as any).createReadStream !== "function"
+        ? await this.readFullBuffer(sftp, remotePath)
+        : await this.readRangeBuffer(sftp, remotePath, startOffset, fileSize - 1);
+
+    const text = rawBuf.toString(encoding);
+    const allLines = text.split(/\r?\n/);
+    // 若文件以换行符结尾，移除末尾空槽再取最后 N 行
+    const hasTrailingNewline = text.endsWith("\n");
+    const effectiveLines =
+      hasTrailingNewline && allLines[allLines.length - 1] === ""
+        ? allLines.slice(0, -1)
+        : allLines;
+
+    const selected = effectiveLines.slice(-tailLines);
+    const content = selected.join("\n") + (hasTrailingNewline && selected.length > 0 ? "\n" : "");
+    const bytesRead = Buffer.byteLength(content, "utf-8");
+
     return {
-      content: buffer.toString(encoding),
-      bytesRead: stats.size,
+      content,
+      bytesRead,
+      totalFileBytes: fileSize,
+      truncated: startOffset > 0 && effectiveLines.length <= tailLines,
     };
+  }
+
+  /**
+   * 顺序流式读取远程文件指定行区间 [startLine..endLine]（命中 endLine 或达 maxBytes 立即早停）
+   */
+  private async readLineRange(
+    sftp: SFTPWrapper,
+    remotePath: string,
+    fileSize: number,
+    startLine: number,
+    endLine: number | undefined,
+    maxBytes: number,
+    encoding: "utf-8" | "ascii"
+  ): Promise<{
+    content: string;
+    bytesRead: number;
+    totalFileBytes: number;
+    startLine: number;
+    endLine: number;
+    truncated: boolean;
+  }> {
+    if (fileSize === 0) {
+      return {
+        content: "",
+        bytesRead: 0,
+        totalFileBytes: 0,
+        startLine,
+        endLine: startLine - 1,
+        truncated: false,
+      };
+    }
+
+    // 兼容无 createReadStream 的轻量单测 Mock（仅对 ≤ maxBytes 小文件回退）
+    if (typeof (sftp as any).createReadStream !== "function") {
+      if (fileSize > maxBytes) {
+        throw new Error(`超出最大读取限制：当前底层 SFTP 通道不支持流式分段读取大文件 (${fileSize} bytes)`);
+      }
+      const fullText = (await this.readFullBuffer(sftp, remotePath)).toString(encoding);
+      const lines = fullText.split(/\r?\n/);
+      const sliceEnd = endLine !== undefined ? Math.min(lines.length, endLine) : lines.length;
+      const selected = lines.slice(startLine - 1, sliceEnd);
+      const content = selected.join("\n");
+      return {
+        content,
+        bytesRead: Buffer.byteLength(content, "utf-8"),
+        totalFileBytes: fileSize,
+        startLine,
+        endLine: startLine + selected.length - 1,
+        truncated: false,
+      };
+    }
+
+    return new Promise((resolve, reject) => {
+      const stream = sftp.createReadStream(remotePath, { highWaterMark: 64 * 1024 });
+      let currentLine = 1;
+      let remainder = "";
+      const collectedLines: string[] = [];
+      let collectedBytes = 0;
+      let truncated = false;
+      let finished = false;
+
+      const finalize = () => {
+        if (finished) return;
+        finished = true;
+        try {
+          stream.destroy();
+        } catch {}
+        const content = collectedLines.join("\n");
+        resolve({
+          content,
+          bytesRead: Buffer.byteLength(content, "utf-8"),
+          totalFileBytes: fileSize,
+          startLine,
+          endLine: collectedLines.length > 0 ? startLine + collectedLines.length - 1 : startLine - 1,
+          truncated,
+        });
+      };
+
+      const pushLine = (line: string): boolean => {
+        if (currentLine >= startLine && (endLine === undefined || currentLine <= endLine)) {
+          const lineBytes = Buffer.byteLength(line, "utf-8") + (collectedLines.length > 0 ? 1 : 0);
+          if (collectedBytes + lineBytes > maxBytes) {
+            truncated = true;
+            return false;
+          }
+          collectedLines.push(line);
+          collectedBytes += lineBytes;
+        }
+        currentLine++;
+        if (endLine !== undefined && currentLine > endLine) {
+          return false;
+        }
+        return true;
+      };
+
+      stream.on("data", (chunk: Buffer | string) => {
+        if (finished) return;
+        const text = remainder + (Buffer.isBuffer(chunk) ? chunk.toString(encoding) : chunk);
+        const parts = text.split(/\r?\n/);
+        remainder = parts.pop() ?? "";
+
+        for (const line of parts) {
+          if (!pushLine(line)) {
+            finalize();
+            return;
+          }
+        }
+      });
+
+      stream.on("end", () => {
+        if (finished) return;
+        if (remainder.length > 0) {
+          pushLine(remainder);
+        }
+        finalize();
+      });
+
+      stream.on("error", (err: Error) => {
+        if (!finished) {
+          finished = true;
+          reject(new Error(`流式按行读取远程文件失败 (${remotePath}): ${err.message}`));
+        }
+      });
+    });
   }
 
   /**
@@ -254,26 +548,31 @@ export class SFTPService {
   }
 
   /**
-   * 删除远程文件或目录
+   * 删除远程文件或目录（内置系统关键路径保护与 lstat 防软链接跟随误删）
    *
    * @param params 删除入参
    * @return 是否成功及删除路径
-   * @throws 目标不存在或无权限删除时抛出异常
+   * @throws 命中受保护路径、目标不存在或无权限删除时抛出异常
    */
   public async remove(
     params: SFTPRemoveParams
   ): Promise<{ removed: boolean; path: string }> {
-    const sftp = await this.getSFTP(params.connectionId);
     const normalizedPath = path.posix.normalize(params.remotePath);
+
+    // P0 加固：前置校验系统关键根目录与只读核心子树防误删
+    assertRemotePathDeletable(normalizedPath, Boolean(params.recursive));
+
+    const sftp = await this.getSFTP(params.connectionId);
 
     if (params.recursive) {
       await this.removeRecursive(sftp, normalizedPath, 0, 10);
     } else {
-      // 优先检查目标是文件还是目录
+      // 使用 lstat 避免软链接指向目录时被误判为目录而 rmdir 失败或跟随
       let isDir = false;
       try {
-        const stats = await this.statInternal(sftp, normalizedPath);
-        isDir = typeof stats.isDirectory === "function" ? stats.isDirectory() : false;
+        const stats = await this.lstatInternal(sftp, normalizedPath);
+        const isSym = typeof stats.isSymbolicLink === "function" ? stats.isSymbolicLink() : false;
+        isDir = !isSym && typeof stats.isDirectory === "function" ? stats.isDirectory() : false;
       } catch {}
 
       if (isDir) {
@@ -304,16 +603,18 @@ export class SFTPService {
   }
 
   /**
-   * 将本地文件上传到远程服务器
+   * 将本地文件上传到远程服务器（受 Local Path Sandbox 保护）
    *
    * @param params 上传参数
    * @return 上传结果及本地/远程路径
-   * @throws 本地文件缺失或传输中断时抛出异常
+   * @throws 越界沙箱、本地文件缺失或传输中断时抛出异常
    */
   public async upload(
     params: SFTPUploadParams
   ): Promise<{ success: boolean; localPath: string; remotePath: string }> {
-    if (!fs.existsSync(params.localPath)) {
+    const safeLocalPath = assertLocalPathAllowed(params.localPath, this.localPathSandbox, "read");
+
+    if (!fs.existsSync(safeLocalPath)) {
       throw new Error(`本地文件不存在: ${params.localPath}`);
     }
 
@@ -327,7 +628,7 @@ export class SFTPService {
     }
 
     await new Promise<void>((resolve, reject) => {
-      sftp.fastPut(params.localPath, normalizedRemotePath, (err) => {
+      sftp.fastPut(safeLocalPath, normalizedRemotePath, (err) => {
         if (err) {
           return reject(new Error(`上传文件失败 (${params.localPath} -> ${normalizedRemotePath}): ${err.message}`));
         }
@@ -343,26 +644,28 @@ export class SFTPService {
   }
 
   /**
-   * 从远程主机下载文件到本地
+   * 从远程主机下载文件到本地（受 Local Path Sandbox 保护）
    *
    * @param params 下载参数
    * @return 下载结果及远程/本地路径
-   * @throws 远程文件缺失或保存失败时抛出异常
+   * @throws 越界沙箱、远程文件缺失或保存失败时抛出异常
    */
   public async download(
     params: SFTPDownloadParams
   ): Promise<{ success: boolean; remotePath: string; localPath: string }> {
+    const safeLocalPath = assertLocalPathAllowed(params.localPath, this.localPathSandbox, "write");
+
     const sftp = await this.getSFTP(params.connectionId);
     const normalizedRemotePath = path.posix.normalize(params.remotePath);
 
     // 确保本地目录存在
-    const localDir = path.dirname(params.localPath);
+    const localDir = path.dirname(safeLocalPath);
     if (!fs.existsSync(localDir)) {
       fs.mkdirSync(localDir, { recursive: true });
     }
 
     await new Promise<void>((resolve, reject) => {
-      sftp.fastGet(normalizedRemotePath, params.localPath, (err) => {
+      sftp.fastGet(normalizedRemotePath, safeLocalPath, (err) => {
         if (err) {
           return reject(new Error(`下载文件失败 (${normalizedRemotePath} -> ${params.localPath}): ${err.message}`));
         }
@@ -378,22 +681,46 @@ export class SFTPService {
   }
 
   /**
-   * 对远程文本文件实施精准锚点差异补丁更新
+   * 对远程文本文件实施精准锚点差异补丁更新（支持单块、多块原子 edits[] 及 dryRun 差异预览）
    *
-   * @param params 差异补丁入参
-   * @return 补丁执行结果及变更统计
+   * @param rawParams 差异补丁入参
+   * @return 补丁执行结果、变更统计及可选 dryRun 差异预览
    * @throws 目标文本未匹配或匹配多处时抛出异常
    */
   public async patchFile(
-    params: SFTPPatchFileParams
+    rawParams: SFTPPatchFileParams
   ): Promise<{
     success: boolean;
     remotePath: string;
     matchesReplaced: number;
     bytesBefore: number;
     bytesAfter: number;
+    dryRun?: boolean;
+    diffPreview?: string;
   }> {
+    const params = SFTPPatchFileParamsSchema.parse(rawParams);
     const normalizedPath = path.posix.normalize(params.remotePath);
+
+    const editList: Array<{ targetContent: string; replacementContent: string; allowMultiple: boolean }> =
+      params.edits && params.edits.length > 0
+        ? params.edits.map((e) => ({
+            targetContent: e.targetContent,
+            replacementContent: e.replacementContent,
+            allowMultiple: e.allowMultiple ?? false,
+          }))
+        : params.targetContent !== undefined && params.replacementContent !== undefined
+        ? [
+            {
+              targetContent: params.targetContent,
+              replacementContent: params.replacementContent,
+              allowMultiple: params.allowMultiple ?? false,
+            },
+          ]
+        : [];
+
+    if (editList.length === 0) {
+      throw new Error("补丁失败：必须提供 targetContent + replacementContent 或非空的 edits 数组");
+    }
 
     // 1. 读取原文件内容
     const { content: originalContent, bytesRead: bytesBefore } = await this.readFile({
@@ -403,32 +730,61 @@ export class SFTPService {
       maxBytes: 524288,
     });
 
-    // 2. 检查待替换文本块
-    if (!originalContent.includes(params.targetContent)) {
-      throw new Error(
-        `补丁失败：待替换的目标文本块未在远程文件 "${normalizedPath}" 中找到。请确保目标文本完全一致（包含换行与缩进空格）。`
-      );
+    // 2. 在内存中按序执行全部补丁校验与替换（全部命中才落盘，保证多块编辑原子性）
+    let currentContent = originalContent;
+    let totalMatchesReplaced = 0;
+    const diffChunks: string[] = [];
+
+    for (let i = 0; i < editList.length; i++) {
+      const edit = editList[i];
+      if (!currentContent.includes(edit.targetContent)) {
+        throw new Error(
+          `补丁失败（第 ${i + 1} 块）：待替换的目标文本块未在远程文件 "${normalizedPath}" 中找到。请确保目标文本完全一致（包含换行与缩进空格）。`
+        );
+      }
+
+      const occurrences = currentContent.split(edit.targetContent).length - 1;
+      if (occurrences > 1 && !edit.allowMultiple) {
+        throw new Error(
+          `补丁失败（第 ${i + 1} 块）：目标文本块在远程文件 "${normalizedPath}" 中匹配到了 ${occurrences} 处。为防止误伤，请包含更多上下文行以确保唯一定位，或显式传入 allowMultiple: true。`
+        );
+      }
+
+      // 使用函数返回值替换以防止 $ 字符被正则引擎误展开
+      if (edit.allowMultiple) {
+        currentContent = currentContent.replaceAll(edit.targetContent, () => edit.replacementContent);
+        totalMatchesReplaced += occurrences;
+      } else {
+        currentContent = currentContent.replace(edit.targetContent, () => edit.replacementContent);
+        totalMatchesReplaced += 1;
+      }
+
+      if (params.dryRun) {
+        const removedLines = edit.targetContent.split(/\r?\n/).map((l) => `- ${l}`).join("\n");
+        const addedLines = edit.replacementContent.split(/\r?\n/).map((l) => `+ ${l}`).join("\n");
+        diffChunks.push(`@@ edit #${i + 1} (matches: ${edit.allowMultiple ? occurrences : 1}) @@\n${removedLines}\n${addedLines}`);
+      }
     }
 
-    const occurrences = originalContent.split(params.targetContent).length - 1;
-    if (occurrences > 1 && !params.allowMultiple) {
-      throw new Error(
-        `补丁失败：目标文本块在远程文件 "${normalizedPath}" 中匹配到了 ${occurrences} 处。为防止误伤，请包含更多上下文行以确保唯一定位，或显式传入 allowMultiple: true。`
-      );
-    }
+    const bytesAfter = Buffer.byteLength(currentContent, "utf-8");
 
-    // 3. 执行替换（使用函数返回值替换以防止 $ 字符被正则引擎误展开）
-    let newContent: string;
-    if (params.allowMultiple) {
-      newContent = originalContent.replaceAll(params.targetContent, () => params.replacementContent);
-    } else {
-      newContent = originalContent.replace(params.targetContent, () => params.replacementContent);
+    // 3. dryRun 预演模式：不回写远端文件，直接返回差异摘要
+    if (params.dryRun) {
+      return {
+        success: true,
+        remotePath: normalizedPath,
+        matchesReplaced: totalMatchesReplaced,
+        bytesBefore,
+        bytesAfter,
+        dryRun: true,
+        diffPreview: diffChunks.join("\n\n"),
+      };
     }
 
     // 4. 回写文件
-    const { bytesWritten: bytesAfter } = await this.writeFile({
+    const writeRes = await this.writeFile({
       remotePath: normalizedPath,
-      content: newContent,
+      content: currentContent,
       connectionId: params.connectionId,
       createDirectories: false,
     });
@@ -436,17 +792,14 @@ export class SFTPService {
     return {
       success: true,
       remotePath: normalizedPath,
-      matchesReplaced: params.allowMultiple ? occurrences : 1,
+      matchesReplaced: totalMatchesReplaced,
       bytesBefore,
-      bytesAfter,
+      bytesAfter: writeRes.bytesWritten,
     };
   }
 
   /**
    * 解析 .gitignore 文件内容为排除规则列表
-   *
-   * @param content .gitignore 文件文本内容
-   * @return 过滤后的有效通配规则数组
    */
   private parseGitignoreContent(content: string): string[] {
     const patterns: string[] = [];
@@ -462,9 +815,6 @@ export class SFTPService {
 
   /**
    * 将排除模式数组转译为远程 tar 命令的 --exclude 参数字符串
-   *
-   * @param excludePatterns 待转译的通配模式列表
-   * @return 拼接后的 --exclude 参数字符串
    */
   private formatExcludeArgs(excludePatterns?: string[]): string {
     if (!excludePatterns || excludePatterns.length === 0) {
@@ -484,9 +834,6 @@ export class SFTPService {
 
   /**
    * 预编译 Glob 匹配规则，支持 `**\/`、`/**`、`*.ext` 与精确路径段匹配
-   *
-   * @param patterns 原始规则字符串列表
-   * @return 预编译后的匹配器数组
    */
   private compileGlobMatchers(patterns: string[]): CompiledGlobMatcher[] {
     const compiled: CompiledGlobMatcher[] = [];
@@ -502,7 +849,6 @@ export class SFTPService {
       } else if (!cleanPattern.includes("*") && !cleanPattern.includes("?") && !cleanPattern.includes("/")) {
         compiled.push({ exactName: cleanPattern });
       } else {
-        // 先转义正则元字符（保留 * 与 ?），再依次展开 ? 与 ** / * 通配符（避免 ? 替换误伤 (?:...)）
         const escaped = cleanPattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
         const regexBody = escaped
           .replace(/\?/g, "[^/]")
@@ -563,9 +909,7 @@ export class SFTPService {
       if (fd !== undefined) {
         try {
           fs.closeSync(fd);
-        } catch {
-          // 忽略关闭异常
-        }
+        } catch {}
       }
     }
   }
@@ -598,12 +942,7 @@ export class SFTPService {
   }
 
   /**
-   * 将本地目录树通过纯 JS 流式 Tar 打包流式上传解压至远程主机
-   *
-   * @param params 目录上传入参
-   * @param options 可选运行时控制项（平台覆盖、进度回调）
-   * @return 上传结果及归档统计
-   * @throws 本地目录不存在或远程解包失败时抛出异常
+   * 将本地目录树通过纯 JS 流式 Tar 打包流式上传解压至远程主机（受 Local Path Sandbox 保护）
    */
   public async uploadDir(
     params: SFTPUploadDirParams,
@@ -615,12 +954,10 @@ export class SFTPService {
     totalFiles: number;
     totalBytes: number;
   }> {
-    const conn = this.connectionPool.getConnection(params.connectionId);
-    if (!conn) {
-      throw new Error(`未找到可用的 SSH 连接 (${params.connectionId || "默认连接"})`);
-    }
+    const safeLocalPath = assertLocalPathAllowed(params.localPath, this.localPathSandbox, "read");
+    const conn = await this.resolveActiveConnection(params.connectionId);
 
-    if (!fs.existsSync(params.localPath) || !fs.statSync(params.localPath).isDirectory()) {
+    if (!fs.existsSync(safeLocalPath) || !fs.statSync(safeLocalPath).isDirectory()) {
       throw new Error(`本地目录不存在或不是有效目录: ${params.localPath}`);
     }
 
@@ -629,20 +966,17 @@ export class SFTPService {
     const platform = options?.platform ?? process.platform;
     const useCompress = params.compress !== false;
 
-    // 1. 收集待排除规则与可执行权限规则并预编译
     const excludePatterns: string[] = [...(params.excludePatterns || [])];
     if (params.excludeGit !== false) {
       excludePatterns.push(".git");
     }
     if (params.useGitignore !== false) {
-      const gitignorePath = path.join(params.localPath, ".gitignore");
+      const gitignorePath = path.join(safeLocalPath, ".gitignore");
       if (fs.existsSync(gitignorePath)) {
         try {
           const content = fs.readFileSync(gitignorePath, "utf-8");
           excludePatterns.push(...this.parseGitignoreContent(content));
-        } catch {
-          // 本地 .gitignore 读取失败，降级忽略
-        }
+        } catch {}
       }
     }
 
@@ -669,8 +1003,6 @@ export class SFTPService {
 
     const tarFlags = useCompress ? "-xzf" : "-xf";
     const remoteCmd = `mkdir -p '${escapedRemote}' && tar ${tarFlags} - -C '${escapedRemote}'`;
-
-    // 2. 建立远程解压通道并边遍历边流式推送（受背压约束，避免全量读入内存）
     const MAX_RECURSION_DEPTH = 64;
 
     await new Promise<void>((resolve, reject) => {
@@ -736,13 +1068,12 @@ export class SFTPService {
             if (settled) return;
 
             const fullPath = path.join(currentDir, entryName);
-            const relPath = path.relative(params.localPath, fullPath).replace(/\\/g, "/");
+            const relPath = path.relative(safeLocalPath, fullPath).replace(/\\/g, "/");
 
             if (this.matchesCompiledGlob(relPath, compiledExcludes)) {
               continue;
             }
 
-            // 使用 lstat 防止软链接循环导致的无限递归
             const stat = await fs.promises.lstat(fullPath);
             if (stat.isSymbolicLink()) {
               continue;
@@ -803,7 +1134,7 @@ export class SFTPService {
           }
         };
 
-        walkAndPack(params.localPath, 0)
+        walkAndPack(safeLocalPath, 0)
           .then(() => {
             if (!settled) {
               pack.finalize();
@@ -825,32 +1156,28 @@ export class SFTPService {
   }
 
   /**
-   * 将远程目录通过流式 Tar 打包并在本地流式解压下载
-   *
-   * @param params 目录下载入参
-   * @return 下载解压统计结果
-   * @throws 远程打包失败或本地写入失败时抛出异常
+   * 将远程目录通过流式 Tar 打包并在本地流式解压下载（强制防 Tar Slip CWE-22、受 Local Path Sandbox 保护、支持 compress 与进度通知）
    */
   public async downloadDir(
-    params: SFTPDownloadDirParams
+    params: SFTPDownloadDirParams,
+    options?: SFTPDownloadDirOptions
   ): Promise<{
     success: boolean;
     remotePath: string;
     localPath: string;
+    totalFiles?: number;
   }> {
-    const conn = this.connectionPool.getConnection(params.connectionId);
-    if (!conn) {
-      throw new Error(`未找到可用的 SSH 连接 (${params.connectionId || "默认连接"})`);
-    }
+    const safeLocalPath = assertLocalPathAllowed(params.localPath, this.localPathSandbox, "write");
+    const conn = await this.resolveActiveConnection(params.connectionId);
 
     const normalizedRemotePath = path.posix.normalize(params.remotePath);
     const escapedRemote = normalizedRemotePath.replace(/'/g, "'\\''");
+    const useCompress = params.compress !== false;
 
-    if (!fs.existsSync(params.localPath)) {
-      fs.mkdirSync(params.localPath, { recursive: true });
+    if (!fs.existsSync(safeLocalPath)) {
+      fs.mkdirSync(safeLocalPath, { recursive: true });
     }
 
-    // 收集远程打包排除参数
     const excludePatterns: string[] = [...(params.excludePatterns || [])];
     if (params.useGitignore !== false) {
       try {
@@ -860,13 +1187,27 @@ export class SFTPService {
           connectionId: params.connectionId,
         });
         excludePatterns.push(...this.parseGitignoreContent(content));
-      } catch {
-        // 远端 .gitignore 读取失败或不存在，降级忽略
-      }
+      } catch {}
     }
 
     const excludeFlags = this.formatExcludeArgs(excludePatterns);
-    const remoteCmd = `tar${excludeFlags} -czf - -C '${escapedRemote}' .`;
+    const tarFlags = useCompress ? "-czf" : "-cf";
+    const remoteCmd = `tar${excludeFlags} ${tarFlags} - -C '${escapedRemote}' .`;
+
+    let totalFiles = 0;
+    let lastProgressAt = 0;
+    const emitProgress = (force = false, currentFile?: string) => {
+      if (!options?.onProgress) return;
+      const now = Date.now();
+      if (!force && now - lastProgressAt < 300) return;
+      lastProgressAt = now;
+      options.onProgress({
+        progress: totalFiles,
+        message: currentFile
+          ? `已流式下载 ${totalFiles} 个文件: ${currentFile}`
+          : `已完成流式下载 ${totalFiles} 个文件`,
+      });
+    };
 
     await new Promise<void>((resolve, reject) => {
       conn.client.exec(remoteCmd, (err, stream) => {
@@ -874,13 +1215,19 @@ export class SFTPService {
           return reject(new Error(`创建远程打包下载通道失败: ${err.message}`));
         }
 
-        const gunzip = zlib.createGunzip();
+        const gunzip = useCompress ? zlib.createGunzip() : undefined;
         const extract = tar.extract();
         let isSettled = false;
 
         const onError = (error: Error) => {
           if (!isSettled) {
             isSettled = true;
+            try {
+              gunzip?.unpipe(extract);
+              gunzip?.destroy();
+              extract.destroy();
+              stream.close?.();
+            } catch {}
             reject(error);
           }
         };
@@ -903,11 +1250,31 @@ export class SFTPService {
           }
         });
 
-        gunzip.on("error", onError);
+        gunzip?.on("error", onError);
         extract.on("error", onError);
 
         extract.on("entry", (header, entryStream, next) => {
-          const destPath = path.join(params.localPath, header.name);
+          // 跳过符号链接/硬链接，防范恶意远端借软链接写入宿主机敏感文件
+          if (header.type === "symlink" || header.type === "link") {
+            entryStream.resume();
+            entryStream.on("end", next);
+            return;
+          }
+
+          // P0 加固：CWE-22 Tar Slip 强制边界校验
+          let destPath: string;
+          try {
+            const cleanName = header.name === "." || header.name === "./" ? "." : header.name;
+            destPath =
+              cleanName === "."
+                ? safeLocalPath
+                : assertSafeTarExtractPath(safeLocalPath, cleanName);
+          } catch (slipErr: any) {
+            entryStream.resume();
+            onError(slipErr instanceof Error ? slipErr : new Error(String(slipErr)));
+            return;
+          }
+
           if (header.type === "directory") {
             try {
               fs.mkdirSync(destPath, { recursive: true });
@@ -921,7 +1288,11 @@ export class SFTPService {
               fs.mkdirSync(path.dirname(destPath), { recursive: true });
               const writeStream = fs.createWriteStream(destPath);
               entryStream.pipe(writeStream);
-              writeStream.on("finish", next);
+              writeStream.on("finish", () => {
+                totalFiles++;
+                emitProgress(totalFiles === 1, header.name);
+                next();
+              });
               writeStream.on("error", next);
             } catch (err: any) {
               next(err);
@@ -932,12 +1303,17 @@ export class SFTPService {
         extract.on("finish", () => {
           if (!isSettled) {
             isSettled = true;
+            emitProgress(true);
             resolve();
           }
         });
 
         const stdoutStream = (stream as any).stdout ?? stream;
-        stdoutStream.pipe(gunzip).pipe(extract);
+        if (gunzip) {
+          stdoutStream.pipe(gunzip).pipe(extract);
+        } else {
+          stdoutStream.pipe(extract);
+        }
       });
     });
 
@@ -945,22 +1321,15 @@ export class SFTPService {
       success: true,
       remotePath: normalizedRemotePath,
       localPath: params.localPath,
+      totalFiles,
     };
   }
-
 
   /**
    * 获取并缓存复用指定连接的 SFTP 会话通道
    */
   private async getSFTP(connectionId?: string): Promise<SFTPWrapper> {
-    const conn = this.connectionPool.getConnection(connectionId);
-    if (!conn) {
-      const lastErr = this.connectionPool.getLastConnectionError();
-      const detail = lastErr ? `。最近一次尝试建连失败原因: ${lastErr}` : "";
-      throw new Error(
-        `未找到可用的 SSH 连接 (${connectionId || "默认连接"})${detail}，请先通过 ssh_connect 建立连接`
-      );
-    }
+    const conn = await this.resolveActiveConnection(connectionId);
 
     const existingPromise = this.sftpSessions.get(conn.id);
     if (existingPromise) {
@@ -990,7 +1359,7 @@ export class SFTPService {
   }
 
   /**
-   * 递归级联删除目录与文件（内置防环与深度限制）
+   * 递归级联删除目录与文件（强制使用 lstat 绝不跟随软链接、内置深度限制与关键路径复检）
    */
   private async removeRecursive(
     sftp: SFTPWrapper,
@@ -1004,8 +1373,10 @@ export class SFTPService {
 
     let isDir = false;
     try {
-      const stats = await this.statInternal(sftp, remotePath);
-      isDir = typeof stats.isDirectory === "function" ? stats.isDirectory() : false;
+      const stats = await this.lstatInternal(sftp, remotePath);
+      const isSym = typeof stats.isSymbolicLink === "function" ? stats.isSymbolicLink() : false;
+      // 软链接严禁递归进入，直接作为普通链接项 unlink
+      isDir = !isSym && typeof stats.isDirectory === "function" ? stats.isDirectory() : false;
     } catch {
       return;
     }
@@ -1071,13 +1442,30 @@ export class SFTPService {
   }
 
   /**
-   * 读取远程状态内部封装
+   * 读取远程状态内部封装（跟随软链接，用于 stat / readFile）
    */
   private statInternal(sftp: SFTPWrapper, remotePath: string): Promise<any> {
     return new Promise<any>((resolve, reject) => {
       sftp.stat(remotePath, (err, stats) => {
         if (err) {
           return reject(new Error(`获取远程文件状态失败 (${remotePath}): ${err.message}`));
+        }
+        resolve(stats);
+      });
+    });
+  }
+
+  /**
+   * 读取远程 lstat 内部封装（绝不跟随软链接，专用于 remove 防跨目录删除）
+   */
+  private lstatInternal(sftp: SFTPWrapper, remotePath: string): Promise<any> {
+    if (typeof (sftp as any).lstat !== "function") {
+      return this.statInternal(sftp, remotePath);
+    }
+    return new Promise<any>((resolve, reject) => {
+      sftp.lstat(remotePath, (err, stats) => {
+        if (err) {
+          return reject(new Error(`获取远程链接状态失败 (${remotePath}): ${err.message}`));
         }
         resolve(stats);
       });
@@ -1098,7 +1486,7 @@ export class SFTPService {
       modifyTime: (attrs?.mtime ?? 0) * 1000,
       accessTime: (attrs?.atime ?? 0) * 1000,
       isDirectory: isDir,
-      isFile: isFile,
+      isFile,
       isSymbolicLink: isSym,
       permissions: formatPermissions(attrs?.mode),
     };

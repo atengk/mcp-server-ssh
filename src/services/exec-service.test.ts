@@ -228,5 +228,108 @@ describe("ExecService 远程命令执行服务", () => {
     await service.execute({ command: "apt-get update", sudo: true });
     expect(auditEvents.some((e) => e.action === "escalate_sudo" && e.level === "security")).toBe(true);
   });
+
+  it("sudo + cwd + env 组合应置于 sudo 子 Shell 内执行以穿透 env_reset，并支持免密 NOPASSWD sudo -n (ADR-0020)", async () => {
+    const mockClient = new MockExecClient();
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "ubuntu" }); // 无登录密码，测试 NOPASSWD
+
+    const service = new ExecService({ connectionPool: pool });
+    await service.execute({
+      command: "whoami && pwd",
+      cwd: "/opt/app",
+      env: { NODE_ENV: "production" },
+      sudo: true,
+    });
+
+    expect(mockClient.lastExecutedCommand).toContain("sudo -n -- bash -c");
+    expect(mockClient.lastExecutedCommand).toContain("export NODE_ENV=");
+    expect(mockClient.lastExecutedCommand).toContain("cd ");
+    expect(mockClient.lastExecutedCommand).toContain("/opt/app");
+    // 不应再生成必错的 sudo -S -p '' cd '/opt/app'
+    expect(mockClient.lastExecutedCommand).not.toMatch(/sudo\s+-[Sn][^&]*\bcd\b/);
+
+    // 非法环境变量名应直接拦截
+    await expect(
+      service.execute({
+        command: "env",
+        env: { "BAD;KEY": "1" },
+      })
+    ).rejects.toThrow(/非法的环境变量键名/);
+  });
+
+  it("无 Bash 的 Alpine/BusyBox 容器返回 127 bash not found 时应自动降级至 POSIX sh 并缓存 (ADR-0020)", async () => {
+    const executedCmds: string[] = [];
+    const mockClient = new MockExecClient();
+    mockClient.exec = vi.fn((cmd, _opts, cb) => {
+      executedCmds.push(cmd);
+      const stream = new MockChannelStream();
+      setTimeout(() => {
+        if (cmd.startsWith("bash ")) {
+          stream.stderr.emit("data", Buffer.from("ash: bash: not found\n"));
+          stream.emit("exit", 127);
+          stream.emit("close");
+        } else {
+          stream.stdout.emit("data", Buffer.from("alpine-ok\n"));
+          stream.emit("exit", 0);
+          stream.emit("close");
+        }
+      }, 5);
+      cb(null, stream);
+      return stream;
+    }) as any;
+
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+
+    const service = new ExecService({ connectionPool: pool });
+    const res1 = await service.execute({ command: "uname -a" });
+    expect(res1.exitCode).toBe(0);
+    expect(res1.stdout).toBe("alpine-ok\n");
+    expect(executedCmds[0]).toBe("bash -l -c 'uname -a'");
+    expect(executedCmds[1]).toBe("sh -l -c 'uname -a'");
+
+    // 第二次调用应直接命中缓存的 sh，不再尝试 bash
+    await service.execute({ command: "id" });
+    expect(executedCmds[2]).toBe("sh -l -c 'id'");
+  });
+
+  it("极简 sh 不支持 -l 参数时应永久缓存降级为 sh -c，避免后续命令重复失败", async () => {
+    const executedCmds: string[] = [];
+    const mockClient = new MockExecClient();
+    mockClient.exec = vi.fn((cmd, _opts, cb) => {
+      executedCmds.push(cmd);
+      const stream = new MockChannelStream();
+      setTimeout(() => {
+        if (cmd.startsWith("bash ")) {
+          stream.stderr.emit("data", Buffer.from("sh: bash: not found\n"));
+          stream.emit("exit", 127);
+        } else if (cmd.startsWith("sh -l ")) {
+          stream.stderr.emit("data", Buffer.from("sh: illegal option -l\n"));
+          stream.emit("exit", 2);
+        } else {
+          stream.stdout.emit("data", Buffer.from("minimal-sh-ok\n"));
+          stream.emit("exit", 0);
+        }
+        stream.emit("close");
+      }, 5);
+      cb(null, stream);
+      return stream;
+    }) as any;
+
+    const pool = new ConnectionPool({ clientFactory: () => mockClient as any });
+    await pool.connect({ host: "127.0.0.1", username: "root" });
+    const service = new ExecService({ connectionPool: pool });
+
+    const r1 = await service.execute({ command: "pwd" });
+    expect(r1.exitCode).toBe(0);
+    expect(r1.stdout).toBe("minimal-sh-ok\n");
+    expect(executedCmds).toEqual(["bash -l -c 'pwd'", "sh -l -c 'pwd'", "sh -c 'pwd'"]);
+
+    // 同连接第 2 次调用直接走 sh -c，绝不重复触发 sh -l
+    const r2 = await service.execute({ command: "id" });
+    expect(r2.exitCode).toBe(0);
+    expect(executedCmds[3]).toBe("sh -c 'id'");
+  });
 });
 

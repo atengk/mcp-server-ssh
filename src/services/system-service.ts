@@ -5,7 +5,7 @@
  * @since 2026-10-14
  */
 
-import type { ConnectionPool } from "../connection/pool.js";
+import type { ConnectionPoolLike } from "../connection/pool.js";
 import { ExecService } from "./exec-service.js";
 import type { DiskUsage, SSHSystemInfoParams, SSHSystemInfoResult } from "../types/system.js";
 
@@ -14,7 +14,7 @@ import type { DiskUsage, SSHSystemInfoParams, SSHSystemInfoResult } from "../typ
  */
 export interface SystemServiceOptions {
   /** 底层多主机连接池实例 */
-  connectionPool: ConnectionPool;
+  connectionPool: ConnectionPoolLike;
   /** 可选的命令执行服务实例 */
   execService?: ExecService;
 }
@@ -23,7 +23,7 @@ export interface SystemServiceOptions {
  * 远程环境巡检与无损体检探针核心服务
  */
 export class SystemService {
-  private connectionPool: ConnectionPool;
+  private connectionPool: ConnectionPoolLike;
   private execService: ExecService;
 
   public constructor(options: SystemServiceOptions) {
@@ -42,26 +42,27 @@ export class SystemService {
    * @return 结构化的系统体检分析报告
    */
   public async getSystemInfo(params: SSHSystemInfoParams): Promise<SSHSystemInfoResult> {
+    // 各分段独立顺序执行（禁用 && 串联短路），确保 Alpine/BusyBox/容器等精简环境单项缺失不影响后续指标采集
     const probeScript = [
       'echo "===OS==="',
-      "cat /etc/os-release 2>/dev/null || uname -s",
+      "cat /etc/os-release 2>/dev/null || uname -s || true",
       'echo "===UNAME==="',
-      "uname -r",
-      "uname -m",
+      "uname -r 2>/dev/null || echo 'unknown-kernel'",
+      "uname -m 2>/dev/null || echo 'unknown-arch'",
       "hostname 2>/dev/null || echo 'localhost'",
       'echo "===UPTIME==="',
-      "cat /proc/uptime 2>/dev/null || uptime",
+      "cat /proc/uptime 2>/dev/null || uptime 2>/dev/null || echo 'unknown'",
       'echo "===CPU==="',
       "nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1",
       "grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 || echo 'Generic CPU'",
       "cat /proc/loadavg 2>/dev/null || echo '0.00 0.00 0.00'",
       'echo "===MEM==="',
-      "grep -E '^(MemTotal|MemFree|MemAvailable):' /proc/meminfo 2>/dev/null",
+      "grep -E '^(MemTotal|MemFree|MemAvailable):' /proc/meminfo 2>/dev/null || true",
       'echo "===DF==="',
-      "df -k -P 2>/dev/null | grep -E '^/'",
+      "df -k -P 2>/dev/null | awk 'NR>1 && ($1 ~ /^\\// || $6 == \"/\")' || true",
       'echo "===PORTS==="',
-      "ss -tlnH 2>/dev/null || netstat -tln 2>/dev/null || echo ''",
-    ].join(" && ");
+      "ss -tlnH 2>/dev/null || netstat -tln 2>/dev/null || true",
+    ].join("; ");
 
     const result = await this.execService.execute({
       command: probeScript,

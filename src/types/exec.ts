@@ -23,7 +23,7 @@ export const SSHExecParamsSchema = z.object({
   dangerouslySkipSafetyCheck: z
     .boolean()
     .default(false)
-    .describe("是否强制跳过前置高危安全拦截规则（危险操作逃生门，需同时配置环境变量 SSH_ALLOW_DANGEROUS_COMMANDS=true 授权）"),
+    .describe("是否强制跳过前置高危安全拦截规则（危险操作逃生门，需同时配置环境变量 MCP_SSH_ALLOW_DANGEROUS_COMMANDS=true 授权）"),
 });
 
 export type SSHExecParams = z.infer<typeof SSHExecParamsSchema>;
