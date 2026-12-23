@@ -8,7 +8,7 @@
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg?style=flat-square)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue.svg?style=flat-square)](https://www.typescriptlang.org/)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-1.x-orange.svg?style=flat-square)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/tests-239%2F239%20passing-brightgreen.svg?style=flat-square)](./src)
+[![Tests](https://img.shields.io/badge/tests-323%2F323%20passing-brightgreen.svg?style=flat-square)](./src)
 
 基于标准 **OpenSSH 协议** 深度连接与操控 Linux/Unix 系统的 **Model Context Protocol (MCP)** 服务。为大语言模型（LLM）和 AI 智能体（Claude Desktop、Cursor、Antigravity、Cline 等）提供安全、可控、零侵入的远程终端执行与 POSIX 文件系统管理基础设施。
 
@@ -32,11 +32,12 @@
   - **纯 JS 流式 Tar 目录双向同步 (`sftp_*_dir`)**：支持排除过滤与自动继承 `.gitignore`，零 C++ 原生编译依赖（[ADR-0008](docs/adr/0008-pure-js-tar-directory-transfer.md)）；
   - **基础文件管理**：单文件安全读写（内置防撑爆阈值）、元数据获取、目录递归建删与软链接防环保护。
 - **🔌 三位一体网络隧道治理 (`ssh_forward_port`)**：统一管控本地转发（Local）、远程暴露（Remote）与 **纯 JS RFC 1928 动态 SOCKS5 代理**，内置空闲超时自动熔断与物理断连级联回收（[ADR-0011](docs/adr/0011-zero-leak-sudo-and-unified-tunnel-governance.md)）。
-- **🛡️ 网络安全与网络暴露收敛**（[ADR-0017](docs/adr/0017-sse-auth-binding-defense-and-surface-hardening.md)）：
-  - **常数时间 SSE 强身份鉴权**：支持 Header Bearer 与 Query Token，双重 SHA-256 常数时间比对防时序攻击；
-  - **默认回环与暴露强制熔断 (Fail-Closed)**：默认收敛绑定 `127.0.0.1`，外部暴露未配置 Token 立即终止启动；
-  - **目标主机白名单 (`Target Allowlist`)**：支持 IP、CIDR 网段、通配符域名与端口约束，阻断内网横向跳板渗透；
-  - **来源白名单与跨域重塑 (`Origin Whitelist`)**：彻底废除通配符 `*`，精确匹配请求来源以防御跨站攻击。
+- **🛡️ 网络安全、主机指纹与纵深隔离**（[ADR-0017](docs/adr/0017-sse-auth-binding-defense-and-surface-hardening.md) / [ADR-0018](docs/adr/0018-host-key-verification-policy.md) / [ADR-0019](docs/adr/0019-streamable-http-session-isolation-and-local-sandbox.md) / [ADR-0020](docs/adr/0020-security-mode-streaming-truncation-and-shell-compatibility.md)）：
+  - **SSH 主机指纹校验 (`Host Key Policy`)**：原生解析 OpenSSH `known_hosts`（含 HMAC-SHA1 哈希主机名与 `@revoked`），默认 `warn` 模式对已知主机指纹突变强制阻断防 MITM，支持 `strict`/`tofu`/`warn`/`off` 并覆盖多跳 `Jump Host`；
+  - **安全运行模式 (`Security Mode`)**：支持 `standard` 与 `readonly` 只读巡检两档，并可通过 `MCP_SSH_SAFETY_RULES_PATH` 接入外部 JSON 自定义安全规则；
+  - **三模传输与会话隔离**：支持 `stdio`、`sse` 与标准 **Streamable HTTP (`/mcp`)**（强制 Header-only Bearer 鉴权禁用 `?token=`），网络模式实施 `Session-Scoped Isolation`（共享静态预建连 + 私有动态连接/默认路由/PTY/隧道）与 Fail-Closed **本地路径沙箱 (`MCP_SSH_LOCAL_ROOTS`)**；
+  - **全链路目标白名单 (`Target Allowlist`)**：统一约束 `ssh_connect`、`ssh_batch_exec`、多跳 `Jump Host` 与 `ssh_forward_port`（含 `-L`/`-R`/SOCKS5），并对 `-L`/`-R`/`-D` 实施对称回环约束防 SSRF；
+  - **全量 MCP Tool Annotations**：31 项原子工具均标注 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint` 供客户端差异化审批。
 - **🏷️ 多实例服务标识与引导指示 (`--server-name` / `--server-instructions`)**：协议级一等公民下发，在多服务并存时向大模型精准传递系统角色定位，工具描述自动修饰紧凑前缀（[ADR-0015](docs/adr/0015-multi-instance-server-identity-and-instructions.md)）。
 - **📜 全景生命周期安全审计 (`AuditService`)**：记录全量 30 个原子工具调用的调用源、入参深度凭据脱敏（密码/私钥自动打码掩饰）与执行耗时，支持纯 Node 原生免依赖多文件轮转切分（[ADR-0014](docs/adr/0014-audit-trail-and-security-compliance.md)）。
 - **🩺 四维全景自检排障套件 (`--doctor`)**：涵盖 Runtime 运行时、本地 OpenSSH 密钥链、配置合规性与目标连通性全方位秒级诊断巡检（[ADR-0013](docs/adr/0013-cli-suite-and-health-doctor.md)）。
@@ -303,13 +304,23 @@ npx @atengk/mcp-server-ssh doctor
 
 | 配置分类 | 规范环境变量 (`MCP_SSH_*`) | 类型 / 取值约束 | 默认值 / 行为说明 |
 | :--- | :--- | :--- | :--- |
-| **传输协议** | `MCP_SSH_TRANSPORT` | 枚举: `"stdio"` \| `"sse"` | 默认 `stdio`（本地宿主管道），`sse` 为网络/容器常驻模式 |
+| **传输协议** | `MCP_SSH_TRANSPORT` | 枚举: `"stdio"` \| `"sse"` \| `"streamable-http"` | 默认 `stdio`（本地宿主管道），`sse` 为传统 SSE 模式，`streamable-http` 为标准 `/mcp` 流式 HTTP 模式 |
 | **服务监听地址** | `MCP_SSH_SERVER_HOST` | IPv4 / 域名 / 回环 | 默认 `127.0.0.1`（安全回环绑定；配置为 `0.0.0.0` 等非回环外部暴露时**强制要求提供 Token，否则启动熔断终止**） |
 | **服务监听端口** | `MCP_SSH_SERVER_PORT` | 整数: `1` ~ `65535` | 默认 `8000` |
-| **网络边界安全** | `MCP_SSH_AUTH_TOKEN` | 敏感字符串 | SSE 模式强身份鉴权令牌（支持 Header Bearer 与 URL Query，双 SHA-256 常数时间防时序攻击） |
+| **网络边界安全** | `MCP_SSH_AUTH_TOKEN` | 敏感字符串 | 网络模式强身份鉴权令牌（`streamable-http` 强制仅 Header Bearer，传统 `sse` 兼容 Query，双 SHA-256 常数时间校验） |
 | **网络边界安全** | `MCP_SSH_ALLOWED_ORIGINS` | 逗号分隔字符串 | CORS 跨域请求来源 Origin 白名单（废除通配符 `*`，未命中或未配置时一律拒绝跨域头） |
-| **网络边界安全** | `MCP_SSH_ALLOWED_TARGETS` | 逗号分隔规则列表 | 出站目标与跳板机白名单列表（支持单个 IP/域名、带端口、CIDR 网段如 `10.0.0.0/8` 及通配符域名如 `*.internal.corp`） |
-| **网络边界安全** | `MCP_SSH_DISABLE_DYNAMIC_CONNECT` | 严格布尔: `"true"` \| `"false"` | 默认 `false`。设为 `true` 时彻底禁用动态 `ssh_connect` 工具，锁定为仅使用预建连目标或本地别名 |
+| **网络边界安全** | `MCP_SSH_ALLOWED_TARGETS` | 逗号分隔规则列表 | 出站目标、多跳跳板机与隧道远端白名单（支持 IP、端口、CIDR 网段如 `10.0.0.0/8` 及通配符域名如 `*.internal.corp`） |
+| **网络边界安全** | `MCP_SSH_DISABLE_DYNAMIC_CONNECT` | 严格布尔: `"true"` \| `"false"` | 默认 `false`。设为 `true` 时彻底禁用动态建连（覆盖 `ssh_connect` 与 `ssh_batch_exec`），仅放行预建连或本地别名 |
+| **主机指纹策略** | `MCP_SSH_HOST_KEY_POLICY` | 枚举: `"strict"` \| `"tofu"` \| `"warn"` \| `"off"` | 默认 `warn`（已知主机指纹突变硬阻断防 MITM，未知主机告警放行）；覆盖多跳跳板全链路，服务端不可覆盖 |
+| **指纹存储路径** | `MCP_SSH_KNOWN_HOSTS_PATH` | 本地文件路径 | 自定义 OpenSSH `known_hosts` 路径，缺省默认 `~/.ssh/known_hosts` |
+| **安全运行模式** | `MCP_SSH_SECURITY_MODE` | 枚举: `"standard"` \| `"readonly"` | 默认 `standard`；设为 `readonly` 时禁用所有远端写/交互/作业/隧道工具并对命令执行施加只读白名单 |
+| **外部安全规则** | `MCP_SSH_SAFETY_RULES_PATH` | 本地 JSON 文件路径 | 外部自定义安全规则文件路径（支持 `extraRules`、`whitelistPatterns` 与 `readonlyExtraCommands`） |
+| **本地路径沙箱** | `MCP_SSH_LOCAL_ROOTS` | 逗号分隔目录列表 | 宿主机允许 SFTP 读写的根目录白名单（防软链接逃逸）；网络模式未配置时默认 Fail-Closed 禁用宿主机文件传输 |
+| **隧道非回环许可** | `MCP_SSH_TUNNEL_ALLOW_NON_LOOPBACK` | 严格布尔: `"true"` \| `"false"` | 默认 `false`（强制 `-L`/`-R`/`-D` 仅回环绑定防暴露与反向 SSRF）；设为 `true` 显式放开非回环 |
+| **连接池容量上限** | `MCP_SSH_MAX_CONNECTIONS` | 正整数 | 连接池最大活跃连接数上限，默认 `50` |
+| **空闲连接回收** | `MCP_SSH_CONNECTION_IDLE_TIMEOUT_MS` | 非负整数毫秒 | 非默认连接空闲自动回收超时，默认 `0`（关闭） |
+| **HTTP 并发上限** | `MCP_SSH_HTTP_MAX_SESSIONS` | 正整数 | SSE / Streamable HTTP 最大并发活跃客户端会话数上限，默认 `50` |
+| **HTTP 请求体上限** | `MCP_SSH_HTTP_MAX_BODY_BYTES` | 正整数字节 | SSE / Streamable HTTP 单次请求体体积上限，默认 `4194304` (4MB) |
 | **默认目标主机** | `MCP_SSH_HOST` | 主机名 / IP 地址 | 预建连默认目标 Linux 服务器 IP 或域名（提供时启动自动建连） |
 | **默认目标端口** | `MCP_SSH_PORT` | 整数: `1` ~ `65535` | 默认目标 SSH 端口号，默认 `22` |
 | **认证用户名** | `MCP_SSH_USER` | 字符串 | 预建连登录用户名（缺省时自动探测本地当前系统用户名） |
@@ -1144,6 +1155,10 @@ flowchart TD
 - [ADR-0014: 全生命周期安全审计轨迹与零泄密凭据脱敏架构](docs/adr/0014-audit-trail-and-security-compliance.md)
 - [ADR-0015: 多实例服务身份标识与引导指示架构](docs/adr/0015-multi-instance-server-identity-and-instructions.md)
 - [ADR-0016: 全面集成 oss-template 工业级开源工程基建与 Apache-2.0 协议切换架构](docs/adr/0016-oss-template-integration-and-apache-license-migration.md)
+- [ADR-0017: SSE 传输模式身份鉴权、暴露熔断与网络边界安全收敛](docs/adr/0017-sse-auth-binding-defense-and-surface-hardening.md)
+- [ADR-0018: SSH 主机指纹校验策略（Host Key Policy）](docs/adr/0018-host-key-verification-policy.md)
+- [ADR-0019: 流式 HTTP 传输演进、网络会话级隔离与本地路径沙箱](docs/adr/0019-streamable-http-session-isolation-and-local-sandbox.md)
+- [ADR-0020: 安全运行模式、流式有界缓冲与 POSIX Shell 兼容演进](docs/adr/0020-security-mode-streaming-truncation-and-shell-compatibility.md)
 
 ---
 

@@ -33,11 +33,11 @@ _Avoid_: Gateway (网关), Proxy (通用代理), Router (路由器), Tunnel (与
 _Avoid_: Firewall (防火墙), Sanitizer (净化器), Validator (通用校验器)
 
 **Output Truncator (输出截断器)**:
-负责监控与限制命令执行返回体积的下游流处理器，在输出超出 Token 安全阈值时智能保留头尾关键上下文并注入元数据说明。
-_Avoid_: Logger (日志记录器), Formatter (格式化器), Filter (过滤器)
+负责在命令输出流采集阶段实施恒定内存有界截断与 ANSI 净化的流处理器，在超出 Token 安全阈值时按 UTF-8 字符边界安全保留头尾关键上下文并注入元数据说明。
+_Avoid_: Logger (日志记录器), Formatter (格式化器), Filter (过滤器), Full Buffer (全量内存缓存)
 
 **Login Shell Wrapper (登录 Shell 包装器)**:
-为避免非登录非交互式环境缺失 PATH 与环境变量，自动将待执行命令封装在登录环境（`bash -l -c`）中执行的机制。
+为避免非登录非交互式环境缺失 PATH 与环境变量，优先封装在登录 Bash（`bash -l -c`）并在无 Bash 的精简容器环境中自动降级为 POSIX `sh` 执行的机制。
 _Avoid_: Shell Script (Shell 脚本), Subshell (子 Shell)
 
 ### 文件系统 (Filesystem)
@@ -71,12 +71,20 @@ _Avoid_: Single Channel (单一渠道)
 ### 传输协议与云原生部署 (Transport & Containerization)
 
 **Transport Mode (传输模式)**:
-MCP 服务端与 AI 客户端之间进行 JSON-RPC 消息交换的底层通信协议承载形态。本项目支持进程间标准输入输出管道 (`stdio`) 与网络长轮询事件流 (`sse`) 两种模式。
+MCP 服务端与 AI 客户端之间进行 JSON-RPC 消息交换的底层通信协议承载形态。本项目支持进程间标准输入输出管道 (`stdio`)、传统事件流 (`sse`) 与流式 HTTP (`streamable-http`) 三种模式。
 _Avoid_: Protocol (协议混称), Communication Method (通信方式)
 
 **SSE Endpoint (SSE 网络端点)**:
 在 `sse` 传输模式下，轻量 HTTP 服务对外暴露的标准接口，专指用于建立长轮询事件流的 `/sse` 路由与用于接收客户端 JSON-RPC 消息的 `/message` 路由。
 _Avoid_: HTTP API, Webhook, REST Route
+
+**Streamable HTTP Endpoint (流式 HTTP 端点)**:
+在 `streamable-http` 传输模式下对外暴露的单一 `/mcp` 标准接口，支持客户端经由标准 HTTP 双向收发与流式升级 JSON-RPC 会话消息。
+_Avoid_: REST API, Legacy SSE, Webhook
+
+**Session-Scoped Isolation (网络会话级隔离)**:
+在网络传输模式下允许共享静态预建连的同时，将各客户端会话的默认连接指针、动态建连、交互终端会话与端口转发隧道严格按会话隔离并在断连时级联回收的资源边界机制。
+_Avoid_: Global Pool (全局共享池), Multi-Tenancy (广义多租户), Shared Context
 
 **Canonical Environment Variable (标准规范环境变量)**:
 遵循 12-Factor App 体系、以 `MCP_SSH_*` 为唯一官方命名空间的一等公民环境变量，彻底剔除历史别名与模糊降级，具备排他性解析权与强类型校验约束。
@@ -102,8 +110,8 @@ _Avoid_: Proxy String, Raw Proxy
 在 `sse` 传输模式下由 HTTP 服务在 `/health` 暴露的轻量无状态检测端点，供 Docker、K8s 或负载均衡器探测服务就绪（Readiness）与存活（Liveness）状态。
 _Avoid_: Ping, Heartbeat Endpoint, Status Page
 
-**SSE Auth Token (SSE 身份鉴权令牌)**:
-在 `sse` 传输模式下用于对入站 HTTP 请求实施强身份校验的共享安全凭证，支持请求头 Bearer 与 Query 参数双向认证。
+**SSE Auth Token (HTTP/SSE 身份鉴权令牌)**:
+在网络传输模式下用于对入站 HTTP 请求实施常数时间强身份校验的共享安全凭证；`streamable-http` (`/mcp`) 强制仅接受请求头 Bearer 认证，传统 `sse` 兼容保留 Query 参数兜底。
 _Avoid_: API Key, Password, Session Cookie
 
 **Loopback Binding (回环地址绑定)**:
@@ -115,7 +123,7 @@ _Avoid_: Localhost, Local Binding, Internal Host
 _Avoid_: Permissive Startup, Warning Fallback
 
 **Target Allowlist (目标主机白名单)**:
-约束动态 `ssh_connect` 连接仅允许指向指定 IP、CIDR 网段或合法域名通配符的访问控制规则。
+约束动态建连（`ssh_connect` 与批量按需建连）、多跳 `Jump Host` 及端口转发隧道远端目标仅允许指向指定 IP、CIDR 网段或合法域名通配符的访问控制规则。
 _Avoid_: Host Blacklist, Target Filter
 
 **Origin Whitelist (来源跨域白名单)**:
@@ -217,8 +225,24 @@ _Avoid_: Logger Adapter, Output Stream (裸输出流), Collector Service
 _Avoid_: Log Entry (普通日志条目), Log Line, Message Packet
 
 **Credential Sanitizer (凭据脱敏引擎)**:
-在审计事件持久化前深度遍历参数树并利用模式匹配强力遮蔽密码、私钥、Token 与内联命令凭据的安全防护管道。
+在审计事件持久化前深度遍历参数树与异常信息并利用模式匹配强力遮蔽密码、私钥、Token、内联命令凭据及高敏文件正文的防护管道。
 _Avoid_: Filter (模糊过滤器), Masker, Stripper
+
+**Host Key Policy (主机指纹校验策略)**:
+在 SSH 握手阶段依据本地 `known_hosts` 校验远程服务器公钥指纹的安全判定策略（支持 `strict`、`tofu`、`warn`、`off` 四档，默认对已知主机指纹突变强制阻断以防范中间人攻击）。
+_Avoid_: Trust All, Cert Verification, Fingerprint Bypass
+
+**Security Mode (安全运行模式)**:
+由服务端全局控制的工具开放范围与远程执行权限档位，严格收敛为只读巡检模式（`readonly`）与标准防护模式（`standard`）两档。
+_Avoid_: Permission Level, Access Profile, Safe Mode, Permissive Mode (与危险命令逃生门混淆)
+
+**Local Path Sandbox (本地路径沙箱)**:
+约束 SFTP 宿主机文件读写工具仅可访问白名单根目录集合并防范软链接逃逸的文件系统隔离边界；在网络暴露模式下未显式配置时默认熔断关闭本地文件传输。
+_Avoid_: Chroot, Working Directory, Local Filter
+
+**Tool Annotations (工具安全注解)**:
+附着于 MCP 工具元数据上的声明式行为语义标记（只读、破坏性、幂等性、开放世界），用于辅助 AI 客户端实施差异化人工审批策略。
+_Avoid_: Tool Tags, Tool Labels, Metadata Comments
 
 ### 服务标识与多实例编排 (Server Identity & Multi-Instance)
 
@@ -259,6 +283,10 @@ _Avoid_: Host Scanner (主机扫描器), DNS Resolver (域名解析器)
 **Batch Execution (`BatchExecService` / `ssh_batch_exec` 批量命令执行)**:
 面向多目标主机集合实施并发限流（`parallel` 信号量池控制）或渐进串行（`serial` 支持 `stopOnError` 遇错中断跳过 `skipped`）的集群命令调度引擎；强制执行前置安全守卫一票否决与单节点 16KB 紧凑输出截断，输出汇总统计与逐节点结构化结果明细。
 _Avoid_: Loop Exec (客户端循环单发), Ansible Playbook (重型外部编排器)
+
+**Transparent Reconnect (操作前透明重连)**:
+当静态预建连或配置别名物理连接因网络抖动意外失活后，在下发新远程操作前受熔断器保护自动按原配置重建物理链路的连接层自愈机制（严禁重放已下发中断的远程命令）。
+_Avoid_: Auto Retry (混淆命令重放), KeepAlive (混淆心跳保活)
 
 ### 开源工程与自动化发版体系 (OSS Engineering & Release Infrastructure)
 

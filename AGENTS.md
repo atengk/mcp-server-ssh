@@ -27,10 +27,12 @@
 - **基础依赖栈**：Node.js (>= 18) + TypeScript 5.x + `@modelcontextprotocol/sdk` + `ssh2` + `zod`。
 - **打包与分发**：使用 `tsup` 打包输出单文件独立执行 Bundle，配置 CLI `bin` 入口与 `stdio` 协议传输。
 - **模块解耦职责划分**：
-  - `src/index.ts`：装配入口（Coordinator），负责服务启动、工具注册、`stdio` 通信监听与环境变量预建连；
-  - `src/connection/`：连接池管理器（KeepAlive 心跳保活、ProxyJump 隧道中继、凭证探测与多主机路由）；
-  - `src/services/`：核心能力实现（无状态命令执行、PTY 会话流、SFTP POSIX 文件操作）；
-  - `src/security/`：前置安全拦截守卫与输出智能截断器；
+  - `src/index.ts`：装配入口（Coordinator），负责服务启动、多传输分发（`stdio`/`sse`/`streamable-http`）与环境变量预建连；
+  - `src/tools/`：按领域解耦的 MCP 工具注册模块与统一安全门禁/审计/`Tool Annotations` 包装器；
+  - `src/server/`：网络传输层（传统 `sse` 与标准 `streamable-http` `/mcp` 端点及 HTTP 公共安全组件）；
+  - `src/connection/`：连接池管理器（KeepAlive 心跳保活、多跳 `Jump Host` 隧道中继、Singleflight 去重、防爆熔断、操作前透明重连、网络会话级隔离与 `Include`/热加载配置解析）；
+  - `src/services/`：核心能力实现（无状态/批量命令执行、PTY 会话流、SFTP POSIX 与流式归档、端口转发隧道、后台脱机作业、系统巡检）；
+  - `src/security/`：前置安全拦截守卫与只读模式、主机指纹校验器（`HostKeyVerifier`）、目标/隧道白名单守卫、本地路径沙箱与防 Tar Slip 守卫、恒定内存流式输出截断器；
   - `src/types/`：统一的数据模型契约与 Zod 校验 Schema。
 
 ## 4. Agent 技能配置 (Agent skills)
