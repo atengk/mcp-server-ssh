@@ -220,11 +220,10 @@ jobs:
         with:
           version: 9
 
-      - name: 设置 Node.js 环境
+      - name: 设置 Node.js 24 环境
         uses: actions/setup-node@v7
         with:
-          node-version: 20
-          registry-url: 'https://registry.npmjs.org'
+          node-version: 24
 
       - name: 安装依赖与构建产物
         run: |
@@ -235,9 +234,9 @@ jobs:
             exit 1
           fi
 
-      - name: 同步版本号并发布至 npm
-        if: vars.ENABLE_NPM_PUBLISH == 'true' || env.NODE_AUTH_TOKEN != ''
+      - name: 同步版本号并发布至 npm (OIDC Trusted Publishing)
         run: |
+          echo "node=$(node -v) npm=$(npm -v) pnpm=$(pnpm -v)"
           npm version ${{ needs.build-artifacts.outputs.raw_version }} --no-git-tag-version --allow-same-version
           PKG_NAME=$(node -p "require('./package.json').name")
           PKG_VER="${{ needs.build-artifacts.outputs.raw_version }}"
@@ -250,8 +249,6 @@ jobs:
               pnpm publish --no-git-checks --access public
             fi
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   # ----------------------------------------------------------------------------
   # Job 5: 构建多架构 Docker 容器镜像并推送至 GHCR

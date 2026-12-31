@@ -188,7 +188,7 @@ git push origin v1.2.6
 - **不可变单次构建**：严格在独立构建任务中编译 Bundle，跨任务传递不可变制品，严禁二次构建引入状态漂移；
 - **自动签名校验**：自动生成 `checksums.txt`（包含打包产物的 SHA-256 签名）；
 - **git-cliff 变更日志**：基于 Conventional Commits 自动提取版本间提交，智能归类特性、缺陷修复与破坏性变更，关联 PR 链接与新贡献者致谢；
-- **自动 npm 发布**：当配置了 `NPM_TOKEN`（或 OIDC Trusted Publishing）且环境变量 `ENABLE_NPM_PUBLISH` 为 true 时，自动发布至 npm 官方注册表；
+- **自动 npm 发布**：已切换至 npm Trusted Publishing (OIDC) 无密钥发布，发版时直接发布至 npm 官方注册表（无需 `NPM_TOKEN` 与 `ENABLE_NPM_PUBLISH` 变量）；
 - **多架构容器镜像**：自动构建 `linux/amd64` 与 `linux/arm64` 双架构 Docker 镜像，并推送至 GitHub Container Registry (`ghcr.io/atengk/mcp-server-ssh`)；
 - **GitHub Step Summary 直出**：在 Actions 运行页面直出版本发版看板与校验和摘要。
 
@@ -205,9 +205,7 @@ git push origin v1.2.6
 如需发布至 npm 或外部容器仓库，请在仓库的 **Settings -> Secrets and variables -> Actions** 中配置对应凭据与变量：
 
 - **npm 官方注册表**:
-  - **推荐方式**：配置 [npm Trusted Publishing (OIDC)](https://docs.npmjs.com/trusted-publishers)，实现零静态 Token 密钥安全发布；
-  - **经典方式**：在 Secrets 中配置 `NPM_TOKEN`；
-  - **开关变量**：在 Variables 中配置 `ENABLE_NPM_PUBLISH: "true"`（未配置时默认跳过 npm 发布，仅生成 GitHub Release 附件与容器镜像）；
+  - 已统一采用 [npm Trusted Publishing (OIDC)](https://docs.npmjs.com/trusted-publishers)，实现零静态 Token 密钥安全发布（`release.yml` 不再读取 `NPM_TOKEN` 或 `ENABLE_NPM_PUBLISH`）；
 - **GitHub Container Registry (GHCR 镜像)**:
   - 默认直接使用流水线内置的 `GITHUB_TOKEN`，自动发布至 `ghcr.io/<owner>/mcp-server-ssh`，**零外部 Secret 配置**；
 - **Docker Hub (可选扩展)**:
